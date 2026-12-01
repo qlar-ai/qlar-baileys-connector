@@ -56,6 +56,11 @@ function withFileLock<T>(filePath: string, work: () => Promise<T>): Promise<T> {
   return run
 }
 
+/** Resolves once every auth file write started so far has ended (an orderly stop must not cut one off). */
+export async function authWritesSettled(): Promise<void> {
+  while (fileLocks.size > 0) await Promise.all([...fileLocks.values()])
+}
+
 const fixFileName = (file: string): string => file.replace(/\//g, '__').replace(/:/g, '-')
 
 /**

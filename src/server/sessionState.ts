@@ -17,13 +17,14 @@ import {
 
 /*
   One session's state at rest: `<dataRoot>/<sessionId>/` holding `meta.json`, `wa_session/*.json`
-  (Baileys auth files) and, once encryption has been used, `state.key` (the session data key wrapped
-  by the KEK). Everything here reads both formats; what it writes depends on the keyring mode.
+  (Baileys auth files), `outbox/*.json` (messages Messenger-BE has not taken yet, see inboundOutbox)
+  and, once encryption has been used, `state.key` (the session data key wrapped by the KEK). Everything here reads both formats; what it writes depends on the keyring mode.
 
   Fail safe for customer sessions: nothing here deletes or overwrites a file it could not read back.
 */
 
 export const WA_DIR = 'wa_session'
+export const OUTBOX_DIR = 'outbox'
 export const META_FILE = 'meta.json'
 export const KEY_FILE = 'state.key'
 export const TOKEN_FIELDS = ['connectorToken', 'pendingConnectorToken'] as const
@@ -273,30 +274,33 @@ export type PrepareResult =
   | { ok: false; reason: string }
 
 interface Inventory {
-  files: { name: string; content: string }[]
+  /** `name` is the place the content is sealed for: the bare file name in wa_session, `outbox/<file>` there. */
+  files: { name: string; path: string; content: string }[]
   meta?: Record<string, unknown>
   encryptedFiles: number
   encryptedFields: number
 }
 
 async function inventory(sessionDir: string, log: StateLog): Promise<Inventory> {
-  const waDir = path.join(sessionDir, WA_DIR)
-  const files: { name: string; content: string }[] = []
-  let entries: fs.Dirent[] = []
-  try {
-    entries = await fsp.readdir(waDir, { withFileTypes: true })
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err
-  }
-  for (const entry of entries) {
-    if (!entry.isFile()) continue
-    const filePath = path.join(waDir, entry.name)
-    if (entry.name.endsWith(TMP_SUFFIX)) {
-      // Left by a write that never reached its rename: the original is intact, the temp is not needed.
-      await fsp.rm(filePath, { force: true }).catch(() => { /* best effort */ })
-      continue
+  const files: Inventory['files'] = []
+  for (const dir of [WA_DIR, OUTBOX_DIR]) {
+    let entries: fs.Dirent[] = []
+    try {
+      entries = await fsp.readdir(path.join(sessionDir, dir), { withFileTypes: true })
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err
     }
-    files.push({ name: entry.name, content: await fsp.readFile(filePath, 'utf-8') })
+    for (const entry of entries) {
+      if (!entry.isFile()) continue
+      const filePath = path.join(sessionDir, dir, entry.name)
+      if (entry.name.endsWith(TMP_SUFFIX)) {
+        // Left by a write that never reached its rename: the original is intact, the temp is not needed.
+        await fsp.rm(filePath, { force: true }).catch(() => { /* best effort */ })
+        continue
+      }
+      const name = dir === WA_DIR ? entry.name : `${dir}/${entry.name}`
+      files.push({ name, path: filePath, content: await fsp.readFile(filePath, 'utf-8') })
+    }
   }
 
   let meta: Record<string, unknown> | undefined
@@ -404,7 +408,7 @@ export async function prepareSessionState(sessionDir: string, keyring: StateKeyr
 
   for (const file of inv.files) {
     if (isEnvelope(file.content) === encrypt) continue
-    const filePath = path.join(sessionDir, WA_DIR, file.name)
+    const filePath = file.path
     try {
       if (encrypt) {
         await verifiedReplace(filePath, cipher.sealAlways(file.name, file.content), (back) => cipher.decodeFile(file.name, back), file.content)
