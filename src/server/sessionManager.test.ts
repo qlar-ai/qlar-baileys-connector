@@ -16,17 +16,26 @@ type FakeHandlers = {
 }
 type FakeOpts = { code?: string; sessionId?: string; agentId?: string; connectorToken?: string; pendingConnectorToken?: string; hosted?: boolean }
 const created: FakeSession[] = []
+// Holds every start() until resolved, to look at a restore halfway.
+let startGate: Promise<void> | undefined
 class FakeSession {
   constructor(public hubUrl: string, public dataRoot: string, public opts: FakeOpts, public handlers: FakeHandlers) {
     created.push(this)
   }
   stopped = false
   async start(): Promise<void> {
+    await startGate
     // A restored session whose id starts with 'fail-' fails to start with a transient (non-account) error.
     if (this.opts.sessionId?.startsWith('fail-')) throw new Error('hub unreachable')
   }
   async stop(): Promise<void> { this.stopped = true }
-  async revoke(): Promise<void> { /* nothing */ }
+  revoked = 0
+  shutdowns = 0
+  async revoke(): Promise<boolean> {
+    this.revoked++
+    return !this.opts.sessionId?.startsWith('comingup-')
+  }
+  async shutdown(): Promise<void> { this.shutdowns++ }
   getConnectorToken(): string | undefined { return this.opts.connectorToken }
 }
 const origLoad = (Module as any)._load
@@ -179,6 +188,63 @@ test('restore_SessionStillRetryingHub_StaysOnceInMap_CountedAndDeletable', async
   assert.ok(!fs.existsSync(s.dir))
 })
 
+test('waitUntilLive_DuringRestore_BringsTheSessionUpAheadOfItsTurn_OnlyOnce', async () => {
+  const s = setupWithMeta({ sessionId: 'a-first', agentId: 'a', hubUrl: 'h' })
+  const second = path.join(s.dataRoot, 'b-second')
+  fs.mkdirSync(second)
+  fs.writeFileSync(path.join(second, 'meta.json'), JSON.stringify({ sessionId: 'b-second', agentId: 'a', hubUrl: 'h' }))
+  let open!: () => void
+  startGate = new Promise((resolve) => { open = resolve })
+  try {
+    const restore = s.manager.restore() // stuck on a-first
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    assert.equal(s.manager.isLive('b-second'), false)
+    assert.equal(s.manager.isStored('b-second'), true)
+    assert.equal(s.manager.isRestored(), false)
+
+    assert.equal(await s.manager.waitUntilLive('b-second', 50), true)
+    open()
+    await restore
+  } finally {
+    startGate = undefined
+  }
+  assert.equal(created.filter((c) => c.opts.sessionId === 'b-second').length, 1)
+  assert.equal(s.manager.isRestored(), true)
+})
+
+test('waitUntilLive_AfterRestore_NotStoredOrNotRestorable_False', async () => {
+  const s = setupWithMeta({ sessionId: 'fail-9', agentId: 'a', hubUrl: 'h' })
+  await s.manager.restore()
+  assert.equal(await s.manager.waitUntilLive('fail-9', 50), false)
+  assert.equal(await s.manager.waitUntilLive('never-here', 50), false)
+  assert.equal(s.manager.isStored('never-here'), false)
+})
+
+test('stop_SessionStillComingUp_False_NothingWiped', async () => {
+  const s = setupWithMeta({ sessionId: 'comingup-1', agentId: 'a', hubUrl: 'h' })
+  await s.manager.restore()
+  assert.equal(await s.manager.stop('comingup-1'), false)
+  assert.equal(s.manager.isLive('comingup-1'), true)
+  assert.ok(fs.existsSync(s.dir))
+})
+
+test('shutdown_StopsEverySession_RevokesNone_WipesNothing', async () => {
+  const s = setupWithMeta({ sessionId: 'up-1', agentId: 'a', hubUrl: 'h' })
+  await s.manager.restore()
+  await s.manager.shutdown()
+  assert.equal(created[0].shutdowns, 1)
+  assert.equal(created[0].revoked, 0)
+  assert.ok(fs.existsSync(path.join(s.dir, 'meta.json')))
+})
+
+test('restore_LockFileInDataRoot_IsLeftAlone', async () => {
+  const s = setupWithMeta({ sessionId: 'lk-1', agentId: 'a', hubUrl: 'h' })
+  fs.writeFileSync(path.join(s.dataRoot, '.connector.lock'), '{}')
+  await s.manager.restore()
+  assert.equal(s.manager.count(), 1)
+  assert.ok(fs.existsSync(path.join(s.dataRoot, '.connector.lock')))
+})
+
 // A session only declares itself hosted (idle sweep, "public server" label) when its manager says so.
 test('startFromCode_DefaultManager_SessionIsHosted', async () => {
   const s = setupWithMeta({ sessionId: 'h-1', agentId: 'a', hubUrl: 'h' })
@@ -278,5 +344,23 @@ test('restore_DecryptMode_TokensBackToPlaintext', async () => {
   await decrypt.restore()
   assert.equal(rawMeta(s.dir).connectorToken, 'tok-4')
   assert.equal(created[0].opts.connectorToken, 'tok-4')
+  assert.ok(!fs.existsSync(path.join(s.dir, 'state.key')))
+})
+
+test('restore_DecryptMode_WaitingInboundMessagesAreConvertedToo', async () => {
+  const key = stateKey()
+  const s = setupWithMeta({ sessionId: 'enc-out', agentId: 'a', hubUrl: 'h', connectorToken: 'tok' })
+  const encrypt = loadStateKeyring({ CONNECTOR_STATE_KEY: key })
+  await new SessionManager('http://localhost/hub', s.dataRoot, true, encrypt).restore()
+  const { SessionStateCipher } = require('./sessionState') as typeof import('./sessionState')
+  const file = path.join(s.dir, 'outbox', '1.json')
+  fs.mkdirSync(path.dirname(file))
+  fs.writeFileSync(file, SessionStateCipher.forSession(s.dir, encrypt).encodeFile('outbox/1.json', '{"hello":1}'))
+  assert.match(fs.readFileSync(file, 'utf-8'), /^qlarenc1:/)
+
+  const decrypt = loadStateKeyring({ CONNECTOR_STATE_KEY: key, CONNECTOR_STATE_MODE: 'decrypt' })
+  await new SessionManager('http://localhost/hub', s.dataRoot, true, decrypt).restore()
+
+  assert.equal(fs.readFileSync(file, 'utf-8'), '{"hello":1}')
   assert.ok(!fs.existsSync(path.join(s.dir, 'state.key')))
 })

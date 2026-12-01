@@ -4,6 +4,8 @@ import pino, { Logger } from 'pino'
 import { ConnectorSession, SessionMeta } from './connectorSession'
 import { isLinked } from './waSession'
 import { resolveSessionDir } from './guards'
+import { LOCK_FILE } from './dataDirLock'
+import { authWritesSettled } from './encryptedAuthState'
 import { prepareSessionState, readMeta, StoredMeta, writeMeta } from './sessionState'
 import { getProcessKeyring, StateKeyring } from './stateCrypto'
 import type { ControlManager } from './controlServer'
@@ -19,6 +21,10 @@ import type { ControlManager } from './controlServer'
  */
 export class SessionManager implements ControlManager {
   private readonly sessions = new Map<string, ConnectorSession>()
+  // Stored sessions being brought up right now.
+  private readonly restoring = new Map<string, Promise<void>>()
+  private restored = false
+  private shuttingDown = false
   private readonly log: Logger = pino({ level: process.env.LOG_LEVEL ?? 'info' })
 
   /**
@@ -115,6 +121,33 @@ export class SessionManager implements ControlManager {
     return this.sessions.has(sessionId)
   }
 
+  /** Whether every stored session has been brought back (or found to be unusable). */
+  isRestored(): boolean {
+    return this.restored
+  }
+
+  /** Whether the session is stored here, live or not. */
+  isStored(sessionId: string): boolean {
+    const dir = resolveSessionDir(this.dataRoot, sessionId)
+    return dir !== null && fs.existsSync(path.join(dir, 'meta.json'))
+  }
+
+  /**
+   * Brings a stored session up ahead of its turn when `restore` has not reached it yet. Resolves true once
+   * it is live; false when it is not after `timeoutMs` (it could not be restored, or the hub is slow).
+   */
+  async waitUntilLive(sessionId: string, timeoutMs: number): Promise<boolean> {
+    if (!this.restored && !this.sessions.has(sessionId) && this.isStored(sessionId)) {
+      let timer: ReturnType<typeof setTimeout> | undefined
+      await Promise.race([
+        this.restoreOne(sessionId),
+        new Promise<void>((resolve) => { timer = setTimeout(resolve, timeoutMs) }),
+      ])
+      clearTimeout(timer)
+    }
+    return this.sessions.has(sessionId)
+  }
+
   /** The live session's connector token, or undefined when the session is not live or has none yet. */
   tokenFor(sessionId: string): string | undefined {
     return this.sessions.get(sessionId)?.getConnectorToken()
@@ -128,15 +161,33 @@ export class SessionManager implements ControlManager {
    * not "pause it": closing the socket without logging out leaves a linked device stranded
    * on the customer's phone, holding one of their four slots against a session that no
    * longer exists anywhere.
+   *
+   * False when the session is only on its way up and WhatsApp could not be told: nothing was torn down.
    */
-  async stop(sessionId: string): Promise<void> {
+  async stop(sessionId: string): Promise<boolean> {
     const session = this.sessions.get(sessionId)
     if (session) {
-      await session.revoke()
+      if (!(await session.revoke())) {
+        this.log.warn({ sessionId }, '[manager] session not revoked: its WhatsApp connection is not up yet')
+        return false
+      }
       this.sessions.delete(sessionId)
     }
     this.wipe(sessionId)
     this.log.info({ sessionId, total: this.sessions.size }, '[manager] session stopped and revoked')
+    return true
+  }
+
+  /**
+   * The process is stopping: every session closes its sockets and keeps its state. Nothing is logged out of
+   * WhatsApp and nothing is wiped.
+   */
+  async shutdown(): Promise<void> {
+    this.shuttingDown = true
+    await Promise.all([...this.sessions.values()].map((session) =>
+      session.shutdown().catch((err) => this.log.warn({ err }, '[manager] session did not stop cleanly'))))
+    await authWritesSettled()
+    this.log.info({ total: this.sessions.size }, '[manager] sessions stopped, WhatsApp links kept')
   }
 
   /** Logout or abandoned pairing — session already tore itself down, just clean up. */
@@ -157,10 +208,20 @@ export class SessionManager implements ControlManager {
 
   /** Bring back sessions persisted on disk after a process/container restart. */
   async restore(): Promise<void> {
+    try {
+      await this.restoreAll()
+    } finally {
+      this.restored = true
+    }
+  }
+
+  private async restoreAll(): Promise<void> {
     if (!fs.existsSync(this.dataRoot)) return
 
     for (const entry of fs.readdirSync(this.dataRoot, { withFileTypes: true })) {
+      if (this.shuttingDown) return
       const sessionId = entry.name
+      if (sessionId.startsWith(LOCK_FILE)) continue
       // Only tenant directories with a safe name are sessions; anything else is left alone, never deleted.
       if (!entry.isDirectory() || !resolveSessionDir(this.dataRoot, sessionId)) {
         this.log.warn({ entry: sessionId }, '[manager] ignoring non-session entry in data root')
@@ -170,80 +231,96 @@ export class SessionManager implements ControlManager {
       // this process — duplicate connections for one account make WhatsApp 401.
       if (this.sessions.has(sessionId)) continue
 
-      const sessionDir = path.join(this.dataRoot, sessionId)
-      const metaPath = path.join(sessionDir, 'meta.json')
+      await this.restoreOne(sessionId)
+    }
+  }
 
-      if (!fs.existsSync(metaPath)) {
+  /** Brings one stored session back; a second call meanwhile joins the first. */
+  private restoreOne(sessionId: string): Promise<void> {
+    let work = this.restoring.get(sessionId)
+    if (!work) {
+      work = this.restoreStored(sessionId).finally(() => this.restoring.delete(sessionId))
+      this.restoring.set(sessionId, work)
+    }
+    return work
+  }
+
+  private async restoreStored(sessionId: string): Promise<void> {
+    const sessionDir = path.join(this.dataRoot, sessionId)
+    const metaPath = path.join(sessionDir, 'meta.json')
+
+    if (!fs.existsSync(metaPath)) {
+      this.wipe(sessionId)
+      this.log.warn({ sessionId }, '[manager] incomplete session on disk (no meta.json) — wiped, not restored')
+      return
+    }
+
+    // Bring the files in line with the state key before anything reads them: encrypt plaintext
+    // ones (or decrypt, in rollback mode). A session whose files do not open with the configured
+    // key is skipped and left exactly as it is — never wiped, it is a customer's linked number.
+    try {
+      const prepared = await prepareSessionState(sessionDir, this.keyring, this.log)
+      if (!prepared.ok) return
+    } catch (err) {
+      this.log.error({ err, sessionId }, '[manager] could not prepare session state (not restored, files kept for the next boot)')
+      return
+    }
+
+    // A dir with no linked WhatsApp creds was never fully paired (or was
+    // half-wiped). Restoring it would spawn an unwatched QR nobody can scan — drop it.
+    // isLinked rather than "wa_session exists": that folder is created before the first QR,
+    // so an abandoned pairing leaves an empty one that used to pass this check.
+    if (!isLinked(sessionDir, this.keyring)) {
+      this.wipe(sessionId)
+      this.log.warn({ sessionId }, '[manager] incomplete session on disk — wiped, not restored')
+      return
+    }
+
+    if (this.shuttingDown) return
+
+    let session: ConnectorSession | undefined
+    try {
+      const meta = readMeta(sessionDir, this.keyring) as SessionMeta
+      const restored: ConnectorSession = new ConnectorSession(
+        this.hubUrl,
+        this.dataRoot,
+        {
+          sessionId: meta.sessionId,
+          agentId: meta.agentId,
+          // Both absent in meta.json written before tokens; the session then generates one.
+          connectorToken: nonEmptyString(meta.connectorToken),
+          pendingConnectorToken: nonEmptyString(meta.pendingConnectorToken),
+          hosted: this.hosted,
+        },
+        {
+          onRegistered: (m) => this.register(m, restored),
+          onClosed: (id) => this.remove(id),
+          onToken: (id, token) => this.persistToken(id, token),
+          onPendingToken: (id, token) => this.persistPendingToken(id, token),
+        },
+      )
+      session = restored
+      this.sessions.set(meta.sessionId, restored)
+      // start() only throws for a permanent answer. A hub that is down is retried by the session itself
+      // in the background, so the session stays in the map (counted, reachable by DELETE) meanwhile.
+      await restored.start()
+      this.log.info({ sessionId: meta.sessionId }, '[manager] restore started')
+    } catch (err) {
+      // Don't leave a dead entry in the map if start() failed, nor its SignalR connection open:
+      // left running it would keep auto-reconnecting and re-register on the hub with no WhatsApp behind it.
+      if (this.sessions.get(sessionId) === session) this.sessions.delete(sessionId)
+      if (session) await session.stop().catch(() => { /* ignore */ })
+
+      // "Messenger account not found" comes from the hub (HubException) when the
+      // account was deleted (e.g. via CMS). This session is permanently dead —
+      // wipe it so it stops failing restore on every boot. start() throws nothing else that
+      // is transient (those are retried inside the session), so anything else is unexpected.
+      const msg = err instanceof Error ? err.message : String(err)
+      if (msg.includes('account not found')) {
         this.wipe(sessionId)
-        this.log.warn({ sessionId }, '[manager] incomplete session on disk (no meta.json) — wiped, not restored')
-        continue
-      }
-
-      // Bring the files in line with the state key before anything reads them: encrypt plaintext
-      // ones (or decrypt, in rollback mode). A session whose files do not open with the configured
-      // key is skipped and left exactly as it is — never wiped, it is a customer's linked number.
-      try {
-        const prepared = await prepareSessionState(sessionDir, this.keyring, this.log)
-        if (!prepared.ok) continue
-      } catch (err) {
-        this.log.error({ err, sessionId }, '[manager] could not prepare session state (not restored, files kept for the next boot)')
-        continue
-      }
-
-      // A dir with no linked WhatsApp creds was never fully paired (or was
-      // half-wiped). Restoring it would spawn an unwatched QR nobody can scan — drop it.
-      // isLinked rather than "wa_session exists": that folder is created before the first QR,
-      // so an abandoned pairing leaves an empty one that used to pass this check.
-      if (!isLinked(sessionDir, this.keyring)) {
-        this.wipe(sessionId)
-        this.log.warn({ sessionId }, '[manager] incomplete session on disk — wiped, not restored')
-        continue
-      }
-
-      let session: ConnectorSession | undefined
-      try {
-        const meta = readMeta(sessionDir, this.keyring) as SessionMeta
-        const restored: ConnectorSession = new ConnectorSession(
-          this.hubUrl,
-          this.dataRoot,
-          {
-            sessionId: meta.sessionId,
-            agentId: meta.agentId,
-            // Both absent in meta.json written before tokens; the session then generates one.
-            connectorToken: nonEmptyString(meta.connectorToken),
-            pendingConnectorToken: nonEmptyString(meta.pendingConnectorToken),
-            hosted: this.hosted,
-          },
-          {
-            onRegistered: (m) => this.register(m, restored),
-            onClosed: (id) => this.remove(id),
-            onToken: (id, token) => this.persistToken(id, token),
-            onPendingToken: (id, token) => this.persistPendingToken(id, token),
-          },
-        )
-        session = restored
-        this.sessions.set(meta.sessionId, restored)
-        // start() only throws for a permanent answer. A hub that is down is retried by the session itself
-        // in the background, so the session stays in the map (counted, reachable by DELETE) meanwhile.
-        await restored.start()
-        this.log.info({ sessionId: meta.sessionId }, '[manager] restore started')
-      } catch (err) {
-        // Don't leave a dead entry in the map if start() failed, nor its SignalR connection open:
-        // left running it would keep auto-reconnecting and re-register on the hub with no WhatsApp behind it.
-        if (this.sessions.get(sessionId) === session) this.sessions.delete(sessionId)
-        if (session) await session.stop().catch(() => { /* ignore */ })
-
-        // "Messenger account not found" comes from the hub (HubException) when the
-        // account was deleted (e.g. via CMS). This session is permanently dead —
-        // wipe it so it stops failing restore on every boot. start() throws nothing else that
-        // is transient (those are retried inside the session), so anything else is unexpected.
-        const msg = err instanceof Error ? err.message : String(err)
-        if (msg.includes('account not found')) {
-          this.wipe(sessionId)
-          this.log.warn({ sessionId }, '[manager] account gone — wiped orphaned session')
-        } else {
-          this.log.error({ err, sessionId }, '[manager] failed to restore session (dropped from memory, files kept for the next boot)')
-        }
+        this.log.warn({ sessionId }, '[manager] account gone — wiped orphaned session')
+      } else {
+        this.log.error({ err, sessionId }, '[manager] failed to restore session (dropped from memory, files kept for the next boot)')
       }
     }
   }
