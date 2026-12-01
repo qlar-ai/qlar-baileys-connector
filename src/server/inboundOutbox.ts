@@ -8,7 +8,9 @@ import { atomicWriteFileSync, OUTBOX_DIR, SessionStateCipher, StateLog } from '.
   twice, so one that cannot be handed over (a Messenger-BE restart longer than the hub gate's wait) must be
   kept: in memory, and on disk under `<sessionDir>/outbox/` as soon as it has to wait, sealed like the rest
   of the state. Messenger-BE recognises a repeated MessageInbound by its WhatsApp id, so sending one again
-  after a lost reply is safe. A reaction has no such id: it is kept only until it has been sent once.
+  after a lost reply is safe. A message is never dropped because Messenger-BE refuses it (its database or Redis
+  may be away for an hour), only for its age; one that is refused again and again no longer holds up the ones
+  behind it. A reaction has no such id: it is kept only until it has been sent once.
 
   No Baileys import here, so it can be tested under tsx.
 */
@@ -23,6 +25,8 @@ interface OutboxItem {
   file?: string
   /** Times Messenger-BE answered with an error. */
   refused: number
+  /** Once it no longer holds up the others: not tried between them before this. */
+  notBefore: number
 }
 
 export interface InboundOutboxOptions {
@@ -44,7 +48,13 @@ export interface InboundOutboxOptions {
 /** Older than this, an answer would come out of nowhere. Messenger-BE remembers message ids as long. */
 export const OUTBOX_MAX_AGE_MS = 24 * 60 * 60_000
 export const OUTBOX_MAX_ITEMS = 500
+/**
+ * Pause after a refusal; the last one repeats. While the first of them run, the messages behind wait, so a
+ * short fault never changes the order.
+ */
 const RETRY_DELAYS_MS = [2_000, 5_000, 10_000, 30_000, 60_000]
+/** Messages behind a refused one that are refused as well: then it is not that one message, and the rest waits. */
+const MAX_REFUSED_PROBES = 3
 /** How long one wait for the hub lasts before the loop looks at the queue again. */
 const GATE_WAIT_MS = 60_000
 
@@ -53,6 +63,8 @@ let fileCounter = 0
 export class InboundOutbox {
   private items: OutboxItem[] = []
   private draining = false
+  /** The one being sent right now. */
+  private sending: OutboxItem | null = null
   private stopped = false
   private wake: (() => void) | null = null
   private cipherCache: SessionStateCipher | undefined
@@ -90,7 +102,7 @@ export class InboundOutbox {
         const text = this.cipher().decodeFile(`${OUTBOX_DIR}/${name}`, fs.readFileSync(path.join(this.dir, name), 'utf-8'))
         const item = JSON.parse(text) as OutboxItem
         if (item.method !== 'MessageInbound' && item.method !== 'ReactionInbound') continue
-        stored.push({ method: item.method, payload: item.payload, at: item.at, file: name, refused: 0 })
+        stored.push({ method: item.method, payload: item.payload, at: item.at, file: name, refused: 0, notBefore: 0 })
       } catch (err) {
         // Left as it is, like every state file that does not open.
         this.opts.log.error({ err: (err as Error).message, file: name }, '[outbox] stored message does not open - left untouched')
@@ -108,10 +120,12 @@ export class InboundOutbox {
    * never touches the disk.
    */
   add(method: OutboxMethod, payload: unknown): void {
-    const item: OutboxItem = { method, payload, at: this.now(), refused: 0 }
+    const item: OutboxItem = { method, payload, at: this.now(), refused: 0, notBefore: 0 }
     this.items.push(item)
     if (this.stopped || !this.opts.gate.isOpen || this.items.length > 1) this.persist(item)
     this.trim()
+    // Behind one that keeps being refused: no reason to wait for its next turn.
+    if (this.items[0].refused > this.delays.length) this.wake?.()
     void this.drain()
   }
 
@@ -135,44 +149,68 @@ export class InboundOutbox {
     this.draining = true
     try {
       while (!this.stopped && this.items.length > 0) {
-        const item = this.items[0]
-        if (this.now() - item.at > this.maxAgeMs) {
-          this.opts.log.error({ method: item.method, at: new Date(item.at).toISOString() }, '[outbox] message too old to deliver - dropped')
-          this.remove(item)
-          continue
-        }
+        this.dropExpired()
+        const head = this.items[0]
+        if (!head) break
         if (!this.opts.gate.isOpen) {
-          this.persist(item)
+          this.persist(head)
           await this.opts.gate.wait(GATE_WAIT_MS)
           continue
         }
-        try {
-          await this.opts.deliver(item.method, item.payload)
-          this.remove(item)
-        } catch (err) {
-          await this.failed(item, err)
-        }
+        // Always the oldest first, so a fault that ends leaves the order as it was.
+        if (await this.send(head)) continue
+        if (head.refused > this.delays.length && (await this.sendPast(head))) continue
+        if (this.items.includes(head)) await this.sleep(this.delayOf(head))
       }
     } finally {
       this.draining = false
     }
   }
 
-  private async failed(item: OutboxItem, err: unknown): Promise<void> {
-    if (item.method === 'ReactionInbound') {
-      // Messenger-BE may have taken it: without an id to recognise it by, it is not sent twice.
-      this.opts.log.error({ err }, '[hub] ReactionInbound failed')
-      this.remove(item)
-      return
+  /** Tries what waits behind a message that keeps being refused. True when something went out. */
+  private async sendPast(head: OutboxItem): Promise<boolean> {
+    let refused = 0
+    for (const item of this.items.filter((other) => other !== head && other.notBefore <= this.now())) {
+      if (this.stopped || !this.opts.gate.isOpen || !this.opts.isConnected() || refused >= MAX_REFUSED_PROBES) return false
+      if (await this.send(item)) return true
+      refused++
+      item.notBefore = this.now() + this.delayOf(item)
     }
-    if (this.opts.isConnected() && ++item.refused > this.delays.length) {
-      this.opts.log.error({ err, refused: item.refused }, '[hub] MessageInbound refused repeatedly - message dropped')
+    return false
+  }
+
+  /** True when the item is dealt with; false when it stays. */
+  private async send(item: OutboxItem): Promise<boolean> {
+    this.sending = item
+    try {
+      await this.opts.deliver(item.method, item.payload)
       this.remove(item)
-      return
+      return true
+    } catch (err) {
+      if (item.method === 'ReactionInbound') {
+        // Messenger-BE may have taken it: without an id to recognise it by, it is not sent twice.
+        this.opts.log.error({ err }, '[hub] ReactionInbound failed')
+        this.remove(item)
+        return true
+      }
+      if (this.opts.isConnected()) item.refused++
+      for (const waiting of this.items) this.persist(waiting)
+      this.opts.log.warn({ err, waiting: this.items.length, refused: item.refused }, '[hub] MessageInbound failed - kept, retrying')
+      return false
+    } finally {
+      this.sending = null
     }
-    for (const waiting of this.items) this.persist(waiting)
-    this.opts.log.warn({ err, waiting: this.items.length }, '[hub] MessageInbound failed - kept, retrying')
-    await this.sleep(this.delays[Math.min(Math.max(item.refused, 1), this.delays.length) - 1] ?? 1_000)
+  }
+
+  private delayOf(item: OutboxItem): number {
+    return this.delays[Math.min(Math.max(item.refused, 1), this.delays.length) - 1] ?? 1_000
+  }
+
+  private dropExpired(): void {
+    for (const item of this.items.filter((other) => this.now() - other.at > this.maxAgeMs)) {
+      this.opts.log.error({ method: item.method, at: new Date(item.at).toISOString(), refused: item.refused }, '[outbox] message too old to deliver - dropped')
+      this.remove(item)
+    }
   }
 
   private sleep(ms: number): Promise<void> {
@@ -191,7 +229,7 @@ export class InboundOutbox {
   /** Bounded: the oldest goes first, never the one being sent right now. */
   private trim(): void {
     while (this.items.length > this.maxItems) {
-      const dropped = this.items[this.draining ? 1 : 0]
+      const dropped = this.items.find((item) => item !== this.sending)!
       this.opts.log.error({ maxItems: this.maxItems, at: new Date(dropped.at).toISOString() }, '[outbox] full - oldest message dropped')
       this.remove(dropped)
     }

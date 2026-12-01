@@ -105,21 +105,74 @@ test('hubAwayForLong_NeverCountsAsRefused', async () => {
   assert.deepEqual(s.delivered, ['a'])
 })
 
-test('refusedRepeatedly_Dropped_TheNextOneGoesOut', async () => {
+test('hubAnswersErrorsForLong_NothingIsLost_OrderIsKept', async () => {
+  // Messenger-BE is up but its Redis or database is not: every message is refused, far more often than five times.
+  const s = setup()
+  s.gate.open()
+  s.state.fail = new Error('server error')
+  const outbox = s.make()
+  for (const m of ['a', 'b', 'c']) outbox.add('MessageInbound', m)
+  await tick(200)
+  assert.ok(s.state.calls > 10, `tried ${s.state.calls} times`)
+  assert.equal(outbox.size, 3)
+  assert.equal(s.files().length, 3)
+
+  s.state.fail = undefined
+  await tick(60)
+  assert.deepEqual(s.delivered, ['a', 'b', 'c'])
+  assert.deepEqual(s.files(), [])
+  outbox.stop()
+})
+
+test('oneMessageRefusedForGood_DoesNotHoldUpTheOthers_AndEndsWithItsAge', async () => {
+  let now = 1_000
+  let bad = 0
+  const good: unknown[] = []
   const s = setup({
+    now: () => now,
+    maxAgeMs: 1_000,
     deliver: async (_m, payload) => {
-      if (payload === 'bad') throw new Error('server error')
+      if (payload === 'bad') {
+        bad++
+        throw new Error('server error')
+      }
       good.push(payload)
     },
   })
-  const good: unknown[] = []
+  const clock = setInterval(() => { now += 5 }, 5)
   s.gate.open()
   const outbox = s.make()
   outbox.add('MessageInbound', 'bad')
-  outbox.add('MessageInbound', 'good')
+  outbox.add('MessageInbound', 'one')
+  await tick(120)
+  assert.deepEqual(good, ['one'])
+  outbox.add('MessageInbound', 'two') // sent at once, the refused one is only waiting for its next turn
+  await tick(10)
+  assert.deepEqual(good, ['one', 'two'])
+  assert.equal(outbox.size, 1)
+  const before = bad
   await tick(80)
-  assert.deepEqual(good, ['good'])
+  assert.ok(bad > before, 'still tried')
+  now += 1_000
+  await tick(40)
+  assert.equal(outbox.size, 0)
   assert.deepEqual(s.files(), [])
+  clearInterval(clock)
+})
+
+test('laterMessageIsNotSentBeforeAnEarlierOne_WhileThatIsTriedTheFirstTimes', async () => {
+  const s = setup({ retryDelaysMs: [200, 200, 200] })
+  s.gate.open()
+  s.state.fail = new Error('server error')
+  const outbox = s.make()
+  outbox.add('MessageInbound', 'a')
+  await tick(5)
+  s.state.fail = undefined
+  outbox.add('MessageInbound', 'b')
+  await tick(10)
+  assert.deepEqual(s.delivered, [])
+  await tick(300)
+  assert.deepEqual(s.delivered, ['a', 'b'])
 })
 
 test('bounded_OldestDropped', async () => {
