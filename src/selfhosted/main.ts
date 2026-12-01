@@ -22,8 +22,17 @@ async function main(): Promise<void> {
     process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0'
   }
 
-  // Stop promptly when the container is stopped (PID 1 ignores SIGTERM unless it handles it).
-  for (const signal of ['SIGTERM', 'SIGINT'] as const) process.on(signal, () => process.exit(0))
+  // Stop promptly when the container is stopped (PID 1 ignores SIGTERM unless it handles it). The session
+  // is stopped, never logged out of WhatsApp.
+  let stopSession: () => Promise<void> = async () => undefined
+  let stopping = false
+  const stop = (exitCode: number): void => {
+    if (stopping) return
+    stopping = true
+    setTimeout(() => process.exit(exitCode), 9_000).unref()
+    void stopSession().catch(() => undefined).finally(() => process.exit(exitCode))
+  }
+  for (const signal of ['SIGTERM', 'SIGINT'] as const) process.on(signal, () => stop(0))
 
   // Loaded only now: on a Node that is too old the dependencies can fail to import with an obscure
   // error, and the version check above must be what the operator reads.
@@ -42,6 +51,16 @@ async function main(): Promise<void> {
   // Not hosted: a session on the customer's own machine must not declare itself to the hub, or it
   // would be labelled "public server" and become eligible for the idle sweep.
   const manager = new SessionManager(command.hubUrl, command.stateDir, false)
+  // Two connectors on one state directory would run the same number twice.
+  const { DataDirLock } = await import('../server/dataDirLock')
+  const lock = await DataDirLock.acquire(command.stateDir, {
+    log: logger,
+    onLost: () => stop(1),
+    isCancelled: () => stopping,
+  })
+  process.on('exit', () => lock?.release())
+  stopSession = () => manager.shutdown()
+  if (stopping) return
   const enrolled = hasEnrolledSession(command.stateDir, isLinked)
   logger.info({ version: connectorVersion(process.env), stateDir: command.stateDir, state: describeKeyring(keyring) }, `[connector] ${command.kind}`)
   const stateWarning = stateStartupWarning(keyring, command.stateDir)

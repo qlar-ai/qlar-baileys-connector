@@ -7,6 +7,7 @@ import { InboundImageContext, isLinked, WaSession } from './waSession'
 import { afterHandshake, newConnectorToken, nextTokenToPresent, registerWithHub, secureAfterPair } from './hubHandshake'
 import { resolveSessionDir } from './guards'
 import { HubGate } from './hubGate'
+import { InboundOutbox } from './inboundOutbox'
 import { retryUntil } from './retry'
 
 /** Pause between attempts to reach the hub for a restored session; the last value repeats until it answers. */
@@ -19,6 +20,24 @@ function isAccountGone(err: unknown): boolean {
 
 /** How long a hub call waits for the connection to finish registering before it is skipped. */
 const HUB_GATE_TIMEOUT_MS = 30_000
+
+/** How long a message to send waits for the WhatsApp socket (a reconnect, a restart) before it is reported failed. */
+const WA_SEND_WAIT_MS = 60_000
+
+/** How long a logout waits for the WhatsApp socket: without one the device stays linked on the phone. */
+const WA_LOGOUT_WAIT_MS = 15_000
+/** The same for a Logout pushed over the hub: nobody waits for its answer, so it can wait longer. */
+const WA_LOGOUT_PUSH_WAIT_MS = 10 * 60_000
+
+/** How long an orderly stop waits for inbound media being handled, then for the hub to take what is queued. */
+const SHUTDOWN_WAIT_MS = 4_000
+const SHUTDOWN_FLUSH_MS = 2_000
+
+/** Pause between attempts to upload inbound media while Messenger-BE is away; then the upload is given up. */
+const UPLOAD_RETRY_DELAYS_MS = [2000, 5000, 10000, 20000, 30000, 30000]
+
+/** What a proxy answers while Messenger-BE restarts; its own answers (4xx, 500) are final. */
+const UPLOAD_RETRY_STATUSES = new Set([502, 503, 504])
 
 /**
  * How long a freshly paired session may sit showing QR codes nobody scans before it is given up.
@@ -142,6 +161,16 @@ export class ConnectorSession {
   private cancelled = false
   // Closed until the connection is registered with the hub (Pair / Reconnect / ReconnectSecure done).
   private readonly gate = new HubGate()
+  // Open while the WhatsApp socket is.
+  private readonly waGate = new HubGate()
+  // Inbound messages on their way to the hub; created once the session's directory is known.
+  private outbox: InboundOutbox | null = null
+  // WhatsApp closed the socket for good (replaced, forbidden): waiting for it is pointless.
+  private waTerminal = false
+  // The socket has been open at least once in this process.
+  private waOpened = false
+  // Messenger-BE predates MessageFailed.
+  private messageFailedUnknown = false
   private readonly log: Logger
 
   constructor(
@@ -272,21 +301,24 @@ export class ConnectorSession {
       'SendMessage',
       async (payload: { to: string; text: string; quotedMessageId?: string; clientMessageId?: string }) => {
         if (!payload?.to || payload?.text == null) return
+        let waMessageId: string
         try {
-          const waMessageId = await this.wa?.sendMessage(payload.to, payload.text, payload.quotedMessageId)
-
-          // Reporting the real id back is what lets Messenger-BE recognise a reaction that later
-          // lands on this message. Best-effort: the message itself has already been delivered, so a
-          // failure here costs the ability to answer a reaction, not the answer.
-          if (payload.clientMessageId && waMessageId && this.sessionId) {
-            try {
-              await this.hubInvoke(connection, 'MessageSent', this.sessionId, payload.clientMessageId, waMessageId)
-            } catch (err) {
-              this.log.warn({ err, waMessageId }, '[hub] MessageSent failed — reactions on this message cannot be traced')
-            }
-          }
+          waMessageId = await (await this.openWa()).sendMessage(payload.to, payload.text, payload.quotedMessageId)
         } catch (err) {
           this.log.error({ err, to: payload.to }, '[hub] send failed')
+          await this.reportSendFailed(connection, payload.clientMessageId, err)
+          return
+        }
+
+        // Reporting the real id back is what lets Messenger-BE recognise a reaction that later
+        // lands on this message. Best-effort: the message itself has already been delivered, so a
+        // failure here costs the ability to answer a reaction, not the answer.
+        if (payload.clientMessageId && waMessageId && this.sessionId) {
+          try {
+            await this.hubInvoke(connection, 'MessageSent', this.sessionId, payload.clientMessageId, waMessageId)
+          } catch (err) {
+            this.log.warn({ err, waMessageId }, '[hub] MessageSent failed — reactions on this message cannot be traced')
+          }
         }
       },
     )
@@ -320,18 +352,21 @@ export class ConnectorSession {
       async (payload: { to: string; imageUrl: string; caption?: string; clientMessageId?: string }) => {
         if (!payload?.to || !payload?.imageUrl) return
 
+        let waMessageId: string
         try {
-          const waMessageId = await this.wa?.sendImageMessage(
-            payload.to,
-            payload.imageUrl,
-            payload.caption ?? '',
-          )
+          waMessageId = await (await this.openWa()).sendImageMessage(payload.to, payload.imageUrl, payload.caption ?? '')
+        } catch (err) {
+          this.log.error({ err, to: payload.to, imageUrl: payload.imageUrl }, '[hub] send picture failed')
+          await this.reportSendFailed(connection, payload.clientMessageId, err)
+          return
+        }
 
+        try {
           if (waMessageId && payload.clientMessageId) {
             await this.hubInvoke(connection, 'MessageSent', this.sessionId, payload.clientMessageId, waMessageId)
           }
         } catch (err) {
-          this.log.error({ err, to: payload.to, imageUrl: payload.imageUrl }, '[hub] send picture failed')
+          this.log.warn({ err, waMessageId }, '[hub] MessageSent failed — reactions on this picture cannot be traced')
         }
       },
     )
@@ -343,7 +378,7 @@ export class ConnectorSession {
       redeployed never registers this handler, and the push lands nowhere. Which is why the server
       only sends it after DeclareVoiceSupport — see declareVoiceSupport below.
 
-      Nothing is reported back. The written answer has already been delivered by the time this
+      Nothing is reported back, not even a failure. The written answer has already been delivered by the time this
       arrives, so a failure here costs the spoken copy of something the user already has, and there
       is no id upstream needs: a reaction on a voice note is not something the agent can answer.
     */
@@ -352,7 +387,7 @@ export class ConnectorSession {
       async (payload: { to: string; audioBase64: string; seconds?: number; mimeType?: string }) => {
         if (!payload?.to || !payload?.audioBase64) return
         try {
-          await this.wa?.sendAudioMessage(
+          await (await this.openWa()).sendAudioMessage(
             payload.to,
             payload.audioBase64,
             payload.seconds ?? 0,
@@ -418,6 +453,7 @@ export class ConnectorSession {
       this.log.info('[hub] GenerateQr — restarting Baileys')
       // Somebody asked for a fresh QR, so somebody is waiting to scan it.
       if (this.unlinkedSince !== null) this.unlinkedSince = Date.now()
+      this.waGate.close()
       this.wa?.stop()
       this.waStarted = false
       this.initWa()
@@ -425,6 +461,9 @@ export class ConnectorSession {
 
     connection.on('Logout', async () => {
       this.log.info('[hub] Logout')
+      await this.waitForWaBeforeLogout(WA_LOGOUT_PUSH_WAIT_MS)
+      // Stopped or replaced while waiting: the session's files may be somebody else's by now.
+      if (this.cancelled) return
       await this.wa?.logout()
       const id = this.sessionId
       if (id) this.handlers.onClosed(id)
@@ -590,7 +629,50 @@ export class ConnectorSession {
     await this.declareImageSupport()
     await this.announceWaState()
     if (this.cancelled) return
+    this.openOutbox().load()
     if (!this.waStarted) this.initWa()
+  }
+
+  /** The WhatsApp session once its socket is open; throws when it does not open in time. */
+  private async openWa(): Promise<WaSession> {
+    if (!(await this.waGate.wait(WA_SEND_WAIT_MS)) || !this.wa) throw new Error('WhatsApp is not connected')
+    return this.wa
+  }
+
+  /**
+   * Tell Messenger-BE a message it pushed here did not reach WhatsApp. Its own hub method, like the
+   * Declare* ones: a Messenger-BE that predates it answers that it does not exist, and is not asked again.
+   */
+  private async reportSendFailed(connection: signalR.HubConnection, clientMessageId: string | undefined, cause: unknown): Promise<void> {
+    if (!this.sessionId || this.cancelled || this.messageFailedUnknown) return
+    const reason = (cause instanceof Error ? cause.message : String(cause)).slice(0, 200)
+    try {
+      await this.hubInvoke(connection, 'MessageFailed', this.sessionId, clientMessageId ?? '', reason)
+    } catch (err) {
+      if (/method does not exist/i.test(err instanceof Error ? err.message : String(err))) this.messageFailedUnknown = true
+      this.log.warn({ err }, '[hub] MessageFailed could not be reported')
+    }
+  }
+
+  /** Waits for the socket to open when it is on its way up; a logout without one leaves the device linked. */
+  private async waitForWaBeforeLogout(timeoutMs: number): Promise<void> {
+    if (this.waGate.isOpen || this.waTerminal || this.blocked || this.cancelled) return
+    if (this.unlinkedSince !== null || !isLinked(this.sessionDir())) return
+    await this.waGate.wait(timeoutMs)
+  }
+
+  private openOutbox(): InboundOutbox {
+    if (!this.outbox) {
+      this.outbox = new InboundOutbox({
+        sessionDir: this.sessionDir(),
+        gate: this.gate,
+        deliver: (method, payload) =>
+          this.connection ? this.connection.invoke(method, payload) : Promise.reject(new Error('hub connection closed')),
+        isConnected: () => this.connection?.state === signalR.HubConnectionState.Connected,
+        log: this.log,
+      })
+    }
+    return this.outbox
   }
 
   /** Stop and forget the connection of a failed attempt so nothing leaks between retries. */
@@ -716,11 +798,7 @@ export class ConnectorSession {
       form.append('isAddressedToBot', String(context.isAddressedToBot))
       form.append('hasText', String(context.hasText))
 
-      const response = await fetch(`${this.apiBaseUrl()}/api/baileys/${this.sessionId}/inbound-image`, {
-        method: 'POST',
-        headers: this.uploadHeaders(),
-        body: form,
-      })
+      const response = await this.upload('inbound-image', form)
 
       if (!response.ok) {
         this.log.warn(
@@ -788,11 +866,7 @@ export class ConnectorSession {
       form.append('isAddressedToBot', String(context.isAddressedToBot))
       form.append('hasText', String(context.hasText))
 
-      const response = await fetch(`${this.apiBaseUrl()}/api/baileys/${this.sessionId}/inbound-document`, {
-        method: 'POST',
-        headers: this.uploadHeaders(),
-        body: form,
-      })
+      const response = await this.upload('inbound-document', form)
 
       if (!response.ok) {
         this.log.warn(
@@ -858,11 +932,7 @@ export class ConnectorSession {
       form.append('messageId', messageId)
       form.append('seconds', String(seconds))
 
-      const response = await fetch(`${this.apiBaseUrl()}/api/baileys/${this.sessionId}/inbound-audio`, {
-        method: 'POST',
-        headers: this.uploadHeaders(),
-        body: form,
-      })
+      const response = await this.upload('inbound-audio', form)
 
       if (!response.ok) {
         this.log.warn(
@@ -898,6 +968,29 @@ export class ConnectorSession {
       this.log.error({ err, messageId, seconds }, '[hub] ✖ voice note transcription failed')
 
       return null
+    }
+  }
+
+  /**
+   * POSTs inbound media. A Messenger-BE that is away (no answer, or a proxy's 502/503/504) is tried again for
+   * a while, because giving up drops the voice note or the picture for good.
+   */
+  private async upload(endpoint: string, form: FormData): Promise<Response> {
+    for (let n = 0; ; n++) {
+      const last = n >= UPLOAD_RETRY_DELAYS_MS.length || this.cancelled
+      try {
+        const response = await fetch(`${this.apiBaseUrl()}/api/baileys/${this.sessionId}/${endpoint}`, {
+          method: 'POST',
+          headers: this.uploadHeaders(),
+          body: form,
+        })
+        if (last || !UPLOAD_RETRY_STATUSES.has(response.status)) return response
+        this.log.warn({ endpoint, status: response.status, attempt: n + 1 }, '[hub] upload not answered - retrying')
+      } catch (err) {
+        if (last) throw err
+        this.log.warn({ err, endpoint, attempt: n + 1 }, '[hub] upload failed - retrying')
+      }
+      await new Promise((resolve) => setTimeout(resolve, UPLOAD_RETRY_DELAYS_MS[n]))
     }
   }
 
@@ -1045,6 +1138,8 @@ export class ConnectorSession {
 
     const sessionId = this.sessionId
     const conn = this.connection
+    const outbox = this.openOutbox()
+    this.waTerminal = false
     this.wa = new WaSession(this.sessionDir(), sessionId)
 
     this.wa
@@ -1056,10 +1151,13 @@ export class ConnectorSession {
           this.log.info({ phone }, '[wa] connected')
           this.unlinkedSince = null
           this.reconnectAttempt = 0
+          this.waOpened = true
+          this.waGate.open()
           this.hubInvoke(conn, 'Connected', sessionId, phone).catch((err) => this.log.error({ err }, '[hub] Connected failed'))
         },
         onDisconnected: (reason, shouldReconnect, statusCode) => {
           this.waStarted = false
+          this.waGate.close()
           if (this.pairingAbandoned(statusCode)) {
             // Nobody scanned any QR in time — the wizard was closed, or the user paired another
             // way. Retrying would only keep generating QRs for nobody, and nothing upstream can
@@ -1077,6 +1175,7 @@ export class ConnectorSession {
             if (!decision.reconnect) {
               // Another device took this session over (440), or WhatsApp refused it (403/411).
               // Retrying only fights the other side. Leave it offline; creds are NOT wiped.
+              this.waTerminal = true
               this.log.error({ statusCode, reason: decision.reason }, '[wa] terminal close — not reconnecting, session left offline')
               return
             }
@@ -1101,8 +1200,7 @@ export class ConnectorSession {
           void this.stop()
         },
         onMessage: (msg) => {
-          this
-            .hubInvoke(conn, 'MessageInbound', {
+          outbox.add('MessageInbound', {
               sessionId,
               agentId: this.agentId,
               from: msg.from,
@@ -1132,7 +1230,6 @@ export class ConnectorSession {
               documents: msg.documents ?? [],
               unreadableAttachment: msg.unreadableAttachment ?? '',
             })
-            .catch((err) => this.log.error({ err }, '[hub] MessageInbound failed'))
         },
         transcribeVoiceNote: (audio, mimeType, seconds, messageId) =>
           this.transcribeVoiceNote(audio, mimeType, seconds, messageId),
@@ -1141,8 +1238,7 @@ export class ConnectorSession {
         hostDocument: (document, mimeType, fileName, messageId, context) =>
           this.hostDocument(document, mimeType, fileName, messageId, context),
         onReaction: (reaction) => {
-          this
-            .hubInvoke(conn, 'ReactionInbound', {
+          outbox.add('ReactionInbound', {
               sessionId,
               agentId: this.agentId,
               from: reaction.from,
@@ -1157,7 +1253,6 @@ export class ConnectorSession {
               groupName: reaction.groupName ?? '',
               isFromSelf: reaction.isFromSelf ?? false,
             })
-            .catch((err) => this.log.error({ err }, '[hub] ReactionInbound failed'))
         },
       })
       .catch((err) => {
@@ -1176,9 +1271,15 @@ export class ConnectorSession {
    * as though the account had never been linked.
    *
    * A failed logout is swallowed: an unreachable WhatsApp must not block teardown, and the
-   * local state is wiped either way.
+   * local state is wiped either way. The exception is a session brought back from disk whose WhatsApp has
+   * not come up yet (a restart in progress, a hub that is down): nothing is torn down and the answer is
+   * false, because wiping it would leave the device linked with nobody left who can log it out.
    */
-  async revoke(): Promise<void> {
+  async revoke(): Promise<boolean> {
+    await this.waitForWaBeforeLogout(WA_LOGOUT_WAIT_MS)
+    const comingUp = this.opts.sessionId && !this.waOpened && !this.waTerminal && !this.blocked && !this.cancelled
+    if (comingUp && isLinked(this.sessionDir())) return false
+
     try {
       await this.wa?.logout()
     } catch (err) {
@@ -1186,10 +1287,31 @@ export class ConnectorSession {
     }
 
     await this.stop()
+    return true
+  }
+
+  /**
+   * Orderly stop of the process: the WhatsApp socket closes first (no logout, the link stays), what it
+   * already delivered is handed over or kept on disk, then the hub connection closes.
+   */
+  async shutdown(): Promise<void> {
+    this.cancelled = true
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer)
+      this.reconnectTimer = null
+    }
+    const wa = this.wa
+    wa?.stop()
+    await wa?.settled(SHUTDOWN_WAIT_MS)
+    await this.outbox?.flush(SHUTDOWN_FLUSH_MS)
+    await this.stop()
   }
 
   async stop(): Promise<void> {
     this.cancelled = true
+    this.outbox?.stop()
+    this.waGate.dispose()
+    this.gate.dispose()
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer)
       this.reconnectTimer = null
