@@ -3,8 +3,10 @@ import makeWASocket, {
   Browsers,
   BufferJSON,
   DisconnectReason,
+  DEFAULT_CONNECTION_CONFIG,
   downloadMediaMessage,
   fetchLatestBaileysVersion,
+  fetchLatestWaWebVersion,
   initAuthCreds,
   isJidGroup,
   makeCacheableSignalKeyStore,
@@ -18,6 +20,7 @@ import pino, { Logger } from 'pino'
 import { isIgnorableJid } from './guards'
 import { fetchPublicImage } from './safeImage'
 import { useEncryptedMultiFileAuthState } from './encryptedAuthState'
+import { resolveWaVersion } from './waVersion'
 
 // Lives in sessionState (no Baileys import, so it is testable); re-exported for existing callers.
 export { isLinked } from './sessionState'
@@ -691,7 +694,12 @@ export class WaSession {
       deps: { initAuthCreds, BufferJSON, proto },
       log: this.log,
     })
-    const { version } = await fetchLatestBaileysVersion()
+    const { version, source: versionSource } = await resolveWaVersion({
+      fetchWeb: () => fetchLatestWaWebVersion({}),
+      fetchBaileys: () => fetchLatestBaileysVersion(),
+      bundled: DEFAULT_CONNECTION_CONFIG.version,
+    })
+    this.log.info({ waVersion: version.join('.'), versionSource }, '[wa] web version')
 
     const socket = makeWASocket({
       version,
