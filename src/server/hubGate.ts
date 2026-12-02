@@ -8,7 +8,7 @@
  */
 export class HubGate {
   private opened = false
-  private waiters = new Set<() => void>()
+  private waiters = new Set<(open: boolean) => void>()
 
   /** Whether the gate is open right now, for callers that must not defer a call by even a tick. */
   get isOpen(): boolean {
@@ -19,21 +19,29 @@ export class HubGate {
     this.opened = true
     const released = [...this.waiters]
     this.waiters.clear()
-    for (const release of released) release()
+    for (const release of released) release(true)
   }
 
   close(): void {
     this.opened = false
   }
 
-  /** Resolves true as soon as the gate is open (immediately if it already is), false on timeout. */
+  /** Closes for good: nobody will open it any more, so whoever waits is told so now. */
+  dispose(): void {
+    this.opened = false
+    const released = [...this.waiters]
+    this.waiters.clear()
+    for (const release of released) release(false)
+  }
+
+  /** Resolves true as soon as the gate is open (immediately if it already is), false on timeout or dispose. */
   wait(timeoutMs: number): Promise<boolean> {
     if (this.opened) return Promise.resolve(true)
 
     return new Promise<boolean>((resolve) => {
-      const release = () => {
+      const release = (open: boolean) => {
         clearTimeout(timer)
-        resolve(true)
+        resolve(open)
       }
       const timer = setTimeout(() => {
         this.waiters.delete(release)

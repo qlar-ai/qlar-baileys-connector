@@ -12,9 +12,14 @@ const log: Logger = pino({ level: process.env.LOG_LEVEL ?? 'info' })
  *
  *   POST   /sessions        { code }   → start a new tenant (Pair with the code; the code is the credential)
  *   DELETE /sessions/:id                → stop + wipe a tenant; requires `Authorization: Bearer <session token>`
- *                                         (secured sessions only; unsecured ones are revoked as before)
+ *                                         (secured sessions only; unsecured ones are revoked as before).
+ *                                         200 only when it was revoked here; 404 when no such session is stored
+ *                                         here; 409 when it is stored but could not be revoked now (retry later)
  *   GET    /sessions                    → { count } only - never the tenant ids
- *   GET    /health                      → liveness + session count
+ *   GET    /health                      → liveness + session count + whether the stored sessions are back
+ *   GET    /ready                       → 200 once the stored sessions are back, 503 before
+ *
+ * While another process holds the data directory, POST and DELETE answer 503.
  */
 export interface ControlManager {
   count(): number
@@ -22,8 +27,18 @@ export interface ControlManager {
   isLive(sessionId: string): boolean
   startFromCode(code: string): Promise<void>
   tokenFor(sessionId: string): string | undefined
-  stop(sessionId: string): Promise<void>
+  /** Revokes a live session; false when it could not be revoked now and was left as it is. */
+  stop(sessionId: string): Promise<boolean>
+  /** Whether the session is stored here, live or not. */
+  isStored(sessionId: string): boolean
+  /** Brings a stored session up ahead of its turn during the restore; true once it is live. */
+  waitUntilLive(sessionId: string, timeoutMs: number): Promise<boolean>
+  /** Whether every stored session has been brought back. */
+  isRestored(): boolean
 }
+
+/** How long DELETE waits for a session that is being restored. With the logout that follows, under the caller's 30 s. */
+const RESTORE_WAIT_MS = 8_000
 
 /**
  * Session ids are checked for shape with the same guard the manager uses before it wipes a
@@ -49,18 +64,20 @@ function bearerMatches(header: string | undefined, expected: string): boolean {
   return timingSafeEqual(presented, wanted)
 }
 
-export function createControlServer(manager: ControlManager, bodyTimeoutMs = 10_000): http.Server {
+/** `ownsData` is false while another process holds the data directory: sessions must not be touched then. */
+export function createControlServer(manager: ControlManager, bodyTimeoutMs = 10_000, ownsData: () => boolean = () => true): http.Server {
   return http.createServer((req, res) => {
-    handleRequest(req, res, manager, bodyTimeoutMs).catch((err) => {
+    handleRequest(req, res, manager, bodyTimeoutMs, ownsData).catch((err) => {
       log.error({ err }, '[control] unhandled request error')
       if (!res.headersSent) sendJson(res, 500, { error: 'internal error' })
     })
   })
 }
 
-export function startControlServer(manager: ControlManager, port: number): void {
-  const server = createControlServer(manager)
+export function startControlServer(manager: ControlManager, port: number, ownsData?: () => boolean): http.Server {
+  const server = createControlServer(manager, undefined, ownsData)
   server.listen(port, () => log.info('[control] listening on port %d', port))
+  return server
 }
 
 async function handleRequest(
@@ -68,6 +85,7 @@ async function handleRequest(
   res: http.ServerResponse,
   manager: ControlManager,
   bodyTimeoutMs: number,
+  ownsData: () => boolean,
 ): Promise<void> {
   applyCors(res)
 
@@ -80,13 +98,24 @@ async function handleRequest(
   const url = req.url ?? ''
 
   if (req.method === 'GET' && url === '/health') {
-    sendJson(res, 200, { ok: true, sessions: manager.count() })
+    sendJson(res, 200, { ok: true, sessions: manager.count(), restored: manager.isRestored() })
+    return
+  }
+
+  if (req.method === 'GET' && url === '/ready') {
+    const ready = ownsData() && manager.isRestored()
+    sendJson(res, ready ? 200 : 503, { ready, sessions: manager.count() })
     return
   }
 
   if (req.method === 'GET' && url === '/sessions') {
     // A count only: the ids are the handles a caller would need to act on another tenant.
     sendJson(res, 200, { count: manager.count() })
+    return
+  }
+
+  if ((req.method === 'POST' || req.method === 'DELETE') && !ownsData()) {
+    sendJsonAndClose(req, res, 503, { error: 'another connector is using this data directory' })
     return
   }
 
@@ -140,9 +169,11 @@ async function handleRequest(
       sendJson(res, 400, { error: 'invalid session id' })
       return
     }
-    if (!manager.isLive(sessionId)) {
-      // Not live here: nothing is stopped or deleted, so this is idempotent.
-      sendJson(res, 200, { ok: true })
+    if (!manager.isLive(sessionId) && !(await manager.waitUntilLive(sessionId, RESTORE_WAIT_MS))) {
+      // Not running here, so nothing is stopped or deleted - and the caller must not take it for revoked:
+      // the session may live on a customer's own connector, or on this one without being up.
+      if (manager.isStored(sessionId)) sendJson(res, 409, { error: 'session is not running' })
+      else sendJson(res, 404, { error: 'session not found' })
       return
     }
     const token = manager.tokenFor(sessionId)
@@ -152,8 +183,8 @@ async function handleRequest(
       sendJson(res, 401, { error: 'unauthorized' })
       return
     }
-    await manager.stop(sessionId)
-    sendJson(res, 200, { ok: true })
+    if (await manager.stop(sessionId)) sendJson(res, 200, { ok: true })
+    else sendJson(res, 409, { error: 'session is not running' })
     return
   }
 

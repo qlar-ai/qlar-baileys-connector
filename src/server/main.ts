@@ -2,6 +2,7 @@ import pino, { Logger } from 'pino'
 import { SessionManager } from './sessionManager'
 import { startControlServer } from './controlServer'
 import { requireHubUrl } from './config'
+import { DataDirLock } from './dataDirLock'
 import { describeKeyring, getProcessKeyring, StateKeyring, stateStartupWarning } from './stateCrypto'
 
 const logger: Logger = pino({ level: process.env.LOG_LEVEL ?? 'info' })
@@ -31,6 +32,8 @@ try {
   process.exit(1)
 }
 const DATA_DIR = process.env.CONNECTOR_DATA_DIR ?? './data'
+/** Under Docker's 10 s stop timeout. */
+const SHUTDOWN_LIMIT_MS = 9_000
 const PORT = Number(process.env.PORT ?? process.env.CONTROL_PORT ?? 8080)
 
 // Loopback hubs use a self-signed dev cert Node rejects by default (local dev).
@@ -48,7 +51,33 @@ async function main(): Promise<void> {
   // reconnects every persisted session (a SignalR connection + Baileys socket each)
   // and can take minutes; awaiting it before listening makes the platform's 230s
   // start probe time out and kill the container in a crash loop.
-  startControlServer(manager, PORT)
+  let lock: DataDirLock | null = null
+  let stopping = false
+  const server = startControlServer(manager, PORT, () => lock !== null && !stopping)
+
+  // PID 1 ignores a signal it does not handle. Sessions are stopped, never logged out of WhatsApp.
+  const stop = (reason: string, exitCode: number): void => {
+    if (stopping) return
+    stopping = true
+    logger.info('[server] %s - stopping', reason)
+    setTimeout(() => process.exit(exitCode), SHUTDOWN_LIMIT_MS).unref()
+    server.close()
+    void manager
+      .shutdown()
+      .catch((err) => logger.error({ err }, '[server] stopping failed'))
+      .finally(() => process.exit(exitCode))
+  }
+  process.on('exit', () => lock?.release())
+  for (const signal of ['SIGTERM', 'SIGINT'] as const) process.on(signal, () => stop(`${signal} received`, 0))
+
+  // Nothing is restored while another process runs this directory's sessions (an overlapping deployment,
+  // a second replica); the port already answers meanwhile.
+  lock = await DataDirLock.acquire(DATA_DIR, {
+    log: logger,
+    onLost: () => stop('data directory taken over by another connector', 1),
+    isCancelled: () => stopping,
+  })
+  if (!lock || stopping) return
 
   manager.restore().catch((err) => logger.error({ err }, '[server] session restore failed'))
 }

@@ -13,6 +13,7 @@ function fakeManager() {
   const calls = { stop: [] as string[], startFromCode: [] as string[] }
   const tokens = new Map<string, string>([['live-1', 'secret-token']])
   const live = new Set<string>(['live-1', 'live-unsecured'])
+  const restored = { value: true }
   return {
     calls,
     count: () => live.size,
@@ -23,16 +24,27 @@ function fakeManager() {
     tokenFor: (sessionId: string) => tokens.get(sessionId),
     stop: async (sessionId: string) => {
       calls.stop.push(sessionId)
+      return sessionId !== 'live-coming-up'
     },
+    // Stored but not live: 'restoring-1' comes up when it is waited for, 'broken-1' never does.
+    isStored: (sessionId: string) => live.has(sessionId) || sessionId === 'restoring-1' || sessionId === 'broken-1',
+    waitUntilLive: async (sessionId: string) => {
+      if (sessionId === 'restoring-1') live.add(sessionId)
+      return live.has(sessionId)
+    },
+    isRestored: () => restored.value,
+    restored,
+    live,
   }
 }
 
 async function withServer(
   timeoutMs: number,
   fn: (port: number, manager: ReturnType<typeof fakeManager>) => Promise<void>,
+  ownsData: () => boolean = () => true,
 ): Promise<void> {
   const manager = fakeManager()
-  const server = createControlServer(manager, timeoutMs)
+  const server = createControlServer(manager, timeoutMs, ownsData)
   await new Promise<void>((r) => server.listen(0, '127.0.0.1', r))
   try {
     await fn((server.address() as net.AddressInfo).port, manager)
@@ -103,7 +115,8 @@ test('GET_health_Unchanged', async () => {
   await withServer(10_000, async (port) => {
     const res = await request(port, 'GET', '/health')
     assert.equal(res.status, 200)
-    assert.deepEqual(JSON.parse(res.body), { ok: true, sessions: 2 })
+    // Additive: the deploy's health check greps `"ok":true`.
+    assert.deepEqual(JSON.parse(res.body), { ok: true, sessions: 2, restored: true })
   })
 })
 
@@ -134,15 +147,6 @@ test('DELETE_CorrectBearer_200_AndStopCalled', async () => {
     assert.equal(res.status, 200)
     assert.deepEqual(JSON.parse(res.body), { ok: true })
     assert.deepEqual(manager.calls.stop, ['live-1'])
-  })
-})
-
-test('DELETE_UnknownSession_200_AndStopNotCalled', async () => {
-  await withServer(10_000, async (port, manager) => {
-    const res = await request(port, 'DELETE', '/sessions/unknown-9', { headers: { Authorization: 'Bearer anything' } })
-    assert.equal(res.status, 200)
-    assert.deepEqual(JSON.parse(res.body), { ok: true })
-    assert.deepEqual(manager.calls.stop, [])
   })
 })
 
@@ -208,11 +212,59 @@ test('DELETE_LiveSecuredSession_NoBearer_401', async () => {
   })
 })
 
-test('DELETE_NotLiveSession_200_StopNotCalled', async () => {
+test('DELETE_SessionNotStoredHere_404_StopNotCalled', async () => {
+  // A 200 would make Messenger-BE skip the hub Logout of a session that lives on a customer's own connector.
   await withServer(10_000, async (port, manager) => {
     const res = await request(port, 'DELETE', '/sessions/gone-7')
-    assert.equal(res.status, 200)
-    assert.deepEqual(JSON.parse(res.body), { ok: true })
+    assert.equal(res.status, 404)
+    assert.deepEqual(JSON.parse(res.body), { error: 'session not found' })
     assert.deepEqual(manager.calls.stop, [])
   })
+})
+
+test('DELETE_StoredSessionThatIsNotUp_409_StopNotCalled', async () => {
+  await withServer(10_000, async (port, manager) => {
+    const res = await request(port, 'DELETE', '/sessions/broken-1')
+    assert.equal(res.status, 409)
+    assert.deepEqual(manager.calls.stop, [])
+  })
+})
+
+test('DELETE_SessionStillBeingRestored_IsBroughtUpAndRevoked', async () => {
+  await withServer(10_000, async (port, manager) => {
+    const res = await request(port, 'DELETE', '/sessions/restoring-1')
+    assert.equal(res.status, 200)
+    assert.deepEqual(manager.calls.stop, ['restoring-1'])
+  })
+})
+
+test('DELETE_LiveSessionWhoseWhatsAppIsNotUpYet_409', async () => {
+  await withServer(10_000, async (port, manager) => {
+    manager.live.add('live-coming-up')
+    const res = await request(port, 'DELETE', '/sessions/live-coming-up')
+    assert.equal(res.status, 409)
+  })
+})
+
+test('ready_FollowsTheRestore_healthStays200', async () => {
+  await withServer(10_000, async (port, manager) => {
+    manager.restored.value = false
+    assert.equal((await request(port, 'GET', '/ready')).status, 503)
+    const health = await request(port, 'GET', '/health')
+    assert.equal(health.status, 200)
+    assert.deepEqual(JSON.parse(health.body), { ok: true, sessions: 2, restored: false })
+    manager.restored.value = true
+    assert.equal((await request(port, 'GET', '/ready')).status, 200)
+  })
+})
+
+test('DataDirectoryHeldByAnother_SessionsAreNotTouched_healthAnswers', async () => {
+  await withServer(10_000, async (port, manager) => {
+    assert.equal((await request(port, 'DELETE', '/sessions/live-unsecured')).status, 503)
+    const post = await request(port, 'POST', '/sessions', { headers: { 'Content-Type': 'application/json' }, body: '{"code":"A"}' })
+    assert.equal(post.status, 503)
+    assert.deepEqual(manager.calls, { stop: [], startFromCode: [] })
+    assert.equal((await request(port, 'GET', '/health')).status, 200)
+    assert.equal((await request(port, 'GET', '/ready')).status, 503)
+  }, () => false)
 })

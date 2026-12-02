@@ -3,8 +3,10 @@ import makeWASocket, {
   Browsers,
   BufferJSON,
   DisconnectReason,
+  DEFAULT_CONNECTION_CONFIG,
   downloadMediaMessage,
   fetchLatestBaileysVersion,
+  fetchLatestWaWebVersion,
   initAuthCreds,
   isJidGroup,
   makeCacheableSignalKeyStore,
@@ -18,6 +20,7 @@ import pino, { Logger } from 'pino'
 import { isIgnorableJid } from './guards'
 import { fetchPublicImage } from './safeImage'
 import { useEncryptedMultiFileAuthState } from './encryptedAuthState'
+import { resolveWaVersion } from './waVersion'
 
 // Lives in sessionState (no Baileys import, so it is testable); re-exported for existing callers.
 export { isLinked } from './sessionState'
@@ -275,6 +278,8 @@ export class WaSession {
   // The full jid each person was last seen under, keyed the same way. A mention has to go back out
   // in the domain the room actually uses — a lid room will not resolve an @s.whatsapp.net jid.
   private readonly knownJids = new Map<string, string>()
+  // Inbound batches still being handled (a voice note or a picture on its way up).
+  private readonly handling = new Set<Promise<void>>()
   private readonly log: Logger
   private readonly baileysLogger: Logger
 
@@ -689,7 +694,12 @@ export class WaSession {
       deps: { initAuthCreds, BufferJSON, proto },
       log: this.log,
     })
-    const { version } = await fetchLatestBaileysVersion()
+    const { version, source: versionSource } = await resolveWaVersion({
+      fetchWeb: () => fetchLatestWaWebVersion({}),
+      fetchBaileys: () => fetchLatestBaileysVersion(),
+      bundled: DEFAULT_CONNECTION_CONFIG.version,
+    })
+    this.log.info({ waVersion: version.join('.'), versionSource }, '[wa] web version')
 
     const socket = makeWASocket({
       version,
@@ -897,7 +907,10 @@ export class WaSession {
     }
 
     socket.ev.on('messages.upsert', (event) => {
-      void handleUpsert(event).catch((err) => this.log.error({ err }, '[in] ✖ inbound batch failed'))
+      const work = handleUpsert(event)
+        .catch((err) => this.log.error({ err }, '[in] ✖ inbound batch failed'))
+        .finally(() => this.handling.delete(work))
+      this.handling.add(work)
     })
 
     // Reactions ride their own event. They carry no text, so the handler above discards them
@@ -1361,6 +1374,13 @@ export class WaSession {
     if (fs.existsSync(this.waDir)) fs.rmSync(this.waDir, { recursive: true, force: true })
   }
 
+  /** Waits for the inbound batches being handled, at most `timeoutMs`. */
+  async settled(timeoutMs: number): Promise<void> {
+    if (this.handling.size === 0) return
+    await Promise.race([Promise.all([...this.handling]), new Promise((resolve) => setTimeout(resolve, timeoutMs))])
+  }
+
+  /** Closes the socket. Never logs the device out: the link survives. */
   stop(): void {
     if (this.socket) {
       try { this.socket.end(undefined) } catch { /* ignore */ }
