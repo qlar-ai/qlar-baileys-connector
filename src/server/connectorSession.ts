@@ -24,6 +24,9 @@ const HUB_GATE_TIMEOUT_MS = 30_000
 /** How long a message to send waits for the WhatsApp socket (a reconnect, a restart) before it is reported failed. */
 const WA_SEND_WAIT_MS = 60_000
 
+/** How many sent message ids a session remembers, so a message pushed again is not sent again. */
+const SENT_IDS_KEPT = 500
+
 /** How long a logout waits for the WhatsApp socket: without one the device stays linked on the phone. */
 const WA_LOGOUT_WAIT_MS = 15_000
 /** The same for a Logout pushed over the hub: nobody waits for its answer, so it can wait longer. */
@@ -171,6 +174,9 @@ export class ConnectorSession {
   private waOpened = false
   // Messenger-BE predates MessageFailed.
   private messageFailedUnknown = false
+  // Messages already handed to WhatsApp (or being handed), by Messenger-BE's id for them. Messenger-BE pushes a
+  // message again when it cannot tell whether its first push arrived; this keeps it from reaching WhatsApp twice.
+  private readonly sentById = new Map<string, Promise<string>>()
   private readonly log: Logger
 
   constructor(
@@ -303,7 +309,8 @@ export class ConnectorSession {
         if (!payload?.to || payload?.text == null) return
         let waMessageId: string
         try {
-          waMessageId = await (await this.openWa()).sendMessage(payload.to, payload.text, payload.quotedMessageId)
+          waMessageId = await this.sendOnce(payload.clientMessageId, async () =>
+            (await this.openWa()).sendMessage(payload.to, payload.text, payload.quotedMessageId))
         } catch (err) {
           this.log.error({ err, to: payload.to }, '[hub] send failed')
           await this.reportSendFailed(connection, payload.clientMessageId, err)
@@ -354,7 +361,8 @@ export class ConnectorSession {
 
         let waMessageId: string
         try {
-          waMessageId = await (await this.openWa()).sendImageMessage(payload.to, payload.imageUrl, payload.caption ?? '')
+          waMessageId = await this.sendOnce(payload.clientMessageId, async () =>
+            (await this.openWa()).sendImageMessage(payload.to, payload.imageUrl, payload.caption ?? ''))
         } catch (err) {
           this.log.error({ err, to: payload.to, imageUrl: payload.imageUrl }, '[hub] send picture failed')
           await this.reportSendFailed(connection, payload.clientMessageId, err)
@@ -384,15 +392,18 @@ export class ConnectorSession {
     */
     connection.on(
       'SendAudioMessage',
-      async (payload: { to: string; audioBase64: string; seconds?: number; mimeType?: string }) => {
+      async (payload: { to: string; audioBase64: string; seconds?: number; mimeType?: string; clientMessageId?: string }) => {
         if (!payload?.to || !payload?.audioBase64) return
         try {
-          await (await this.openWa()).sendAudioMessage(
-            payload.to,
-            payload.audioBase64,
-            payload.seconds ?? 0,
-            payload.mimeType ?? 'audio/ogg; codecs=opus',
-          )
+          await this.sendOnce(payload.clientMessageId, async () => {
+            await (await this.openWa()).sendAudioMessage(
+              payload.to,
+              payload.audioBase64,
+              payload.seconds ?? 0,
+              payload.mimeType ?? 'audio/ogg; codecs=opus',
+            )
+            return ''
+          })
         } catch (err) {
           this.log.error({ err, to: payload.to }, '[hub] send voice note failed')
         }
@@ -631,6 +642,24 @@ export class ConnectorSession {
     if (this.cancelled) return
     this.openOutbox().load()
     if (!this.waStarted) this.initWa()
+  }
+
+  /**
+   * Sends a message once per id: a second push of the same id gets the first one's outcome. One that failed may be
+   * tried again. Without an id (an older Messenger-BE) every push is sent.
+   */
+  private sendOnce(clientMessageId: string | undefined, send: () => Promise<string>): Promise<string> {
+    if (!clientMessageId) return send()
+    const earlier = this.sentById.get(clientMessageId)
+    if (earlier) {
+      this.log.info({ clientMessageId }, '[hub] message pushed again - not sent again')
+      return earlier
+    }
+    const sending = send()
+    this.sentById.set(clientMessageId, sending)
+    sending.catch(() => this.sentById.delete(clientMessageId))
+    if (this.sentById.size > SENT_IDS_KEPT) this.sentById.delete(this.sentById.keys().next().value!)
+    return sending
   }
 
   /** The WhatsApp session once its socket is open; throws when it does not open in time. */
