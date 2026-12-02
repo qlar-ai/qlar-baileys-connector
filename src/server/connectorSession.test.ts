@@ -37,6 +37,13 @@ class FakeWa {
   connectedPhoneNumber: string | null = null
   constructor() { was.push(this) }
   async start(cb: unknown): Promise<void> { this.cb = cb }
+  async sendImageMessage(): Promise<string> {
+    this.sent.push('image')
+    return 'wa-image'
+  }
+  async sendAudioMessage(): Promise<void> {
+    this.sent.push('audio')
+  }
   async sendMessage(_to: string, text: string): Promise<string> {
     if (this.sendError) throw this.sendError
     this.sent.push(text)
@@ -212,4 +219,37 @@ test('LogoutPush_WhileWhatsAppComesUp_LogsOutOnceItIsUp', async () => {
   await pushed
   assert.equal(was[0].loggedOut, 1)
   assert.deepEqual(closed, ['s1'])
+})
+
+test('send_PushedAgain_WithTheSameId_GoesToWhatsAppOnce_AndIsReportedAgain', async () => {
+  // Messenger-BE pushes a message again when it cannot tell whether the first push arrived.
+  const { session } = newSession()
+  await session.start()
+  was[0].cb.onConnected('62')
+  const first = connection.handlers.get('SendMessage')!({ to: '1', text: 'once', clientMessageId: 'c1' })
+  const again = connection.handlers.get('SendMessage')!({ to: '1', text: 'once', clientMessageId: 'c1' })
+  await Promise.all([first, again])
+  await connection.handlers.get('SendImageMessage')!({ to: '1', imageUrl: 'https://x/p.png', clientMessageId: 'c2' })
+  await connection.handlers.get('SendImageMessage')!({ to: '1', imageUrl: 'https://x/p.png', clientMessageId: 'c2' })
+  await connection.handlers.get('SendAudioMessage')!({ to: '1', audioBase64: 'AAAA', clientMessageId: 'c3' })
+  await connection.handlers.get('SendAudioMessage')!({ to: '1', audioBase64: 'AAAA', clientMessageId: 'c3' })
+  await connection.handlers.get('SendMessage')!({ to: '1', text: 'other', clientMessageId: 'c4' })
+  await connection.handlers.get('SendMessage')!({ to: '1', text: 'no id' })
+  await connection.handlers.get('SendMessage')!({ to: '1', text: 'no id' })
+
+  assert.deepEqual(was[0].sent, ['once', 'image', 'audio', 'other', 'no id', 'no id'])
+  assert.deepEqual(connection.calls('MessageSent').map((a) => a[1]), ['c1', 'c1', 'c2', 'c2', 'c4'])
+  await session.stop()
+})
+
+test('send_FailedFirst_ASecondPushWithTheSameIdIsTried', async () => {
+  const { session } = newSession()
+  await session.start()
+  was[0].cb.onConnected('62')
+  was[0].sendError = new Error('not on WhatsApp')
+  await connection.handlers.get('SendMessage')!({ to: '1', text: 'x', clientMessageId: 'c1' })
+  was[0].sendError = undefined
+  await connection.handlers.get('SendMessage')!({ to: '1', text: 'x', clientMessageId: 'c1' })
+  assert.deepEqual(was[0].sent, ['x'])
+  await session.stop()
 })
