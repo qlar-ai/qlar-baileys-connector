@@ -1,0 +1,93 @@
+# Builds the connector image of Qlar on-premise installs (Dockerfile.selfhosted; the install starts its multi-session
+# server with `node dist/server/main.js`) and pushes it where those installs pull their images from (qlar-onprem
+# docs/images-and-ci.md):
+#
+#   push to dev  -> acrpusakadev.azurecr.io/onprem/wa-connector:<run number> and :latest   (GitHub environment "development")
+#   push to main -> acrpusakaprod.azurecr.io/onprem/wa-connector:<run number> and :latest  (GitHub environment "production")
+#                   and the same tags in acrqlaronprem.azurecr.io (public, anonymous pull: the customers' registry)
+#
+# The connector that builders run on their own computer is released separately (release.yml, ghcr.io, on a version tag).
+#
+# Azure sign-in is OIDC with the environment's managed identity (vars.AZURE_CLIENT_ID, the same one deploy.yml uses:
+# id-github-wa-connector-{dev,prod}). It has AcrPush on acrpusakadev (dev), resp. acrpusakaprod and acrqlaronprem (prod).
+# Never push anything but onprem/* to acrqlaronprem: anonymous pull applies to the whole registry.
+
+name: On-premise image
+
+on:
+  push:
+    branches: [dev, main]
+    paths:
+      - "src/**"
+      - "package.json"
+      - "package-lock.json"
+      - "tsconfig.json"
+      - "Dockerfile.selfhosted"
+      - ".dockerignore"
+      - ".github/workflows/onprem-image.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: onprem-image-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  image:
+    name: Build and push (${{ github.ref_name == 'main' && 'production' || 'development' }})
+    runs-on: ubuntu-latest
+    if: github.ref_name == 'dev' || github.ref_name == 'main'
+    environment: ${{ github.ref_name == 'main' && 'production' || 'development' }}
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      IMAGE: onprem/wa-connector
+      REGISTRIES: ${{ github.ref_name == 'main' && 'acrpusakaprod acrqlaronprem' || 'acrpusakadev' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Version
+        run: |
+          echo "VERSION=$(node -p "require('./package.json').version")" >> "$GITHUB_ENV"
+          echo "TAG=${{ github.run_number }}" >> "$GITHUB_ENV"
+
+      - name: Build
+        run: >
+          docker build -f Dockerfile.selfhosted
+          --build-arg VERSION=$VERSION
+          --label org.opencontainers.image.revision=${{ github.sha }}
+          --label org.opencontainers.image.version=$VERSION
+          -t "$IMAGE:$TAG" .
+
+      # The install's server must start and answer /health before the image is pushed anywhere. Its hub is not there,
+      # so it only has to come up: no session, no pairing.
+      - name: Smoke test
+        run: |
+          docker run -d --name wa -p 8115:8115 --entrypoint node \
+            -e HUB_URL=http://127.0.0.1:9/hubs/connector -e PORT=8115 -e CONNECTOR_DATA_DIR=/state \
+            -e CONNECTOR_STATE_KEY="$(openssl rand -base64 32)" "$IMAGE:$TAG" dist/server/main.js
+          for i in $(seq 1 30); do curl -fsS http://localhost:8115/health && break; sleep 1; done
+          curl -fsS http://localhost:8115/health | grep -q '"ok":true' || { docker logs wa; exit 1; }
+          docker run --rm "$IMAGE:$TAG" version | tee version.txt
+          grep -q "$VERSION" version.txt
+          docker rm -f wa
+
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Push
+        run: |
+          for registry in $REGISTRIES; do
+            az acr login -n "$registry"
+            for tag in "$TAG" latest; do
+              docker tag "$IMAGE:$TAG" "$registry.azurecr.io/$IMAGE:$tag"
+              docker push "$registry.azurecr.io/$IMAGE:$tag"
+            done
+            echo "pushed $registry.azurecr.io/$IMAGE:$TAG (+ latest), version $VERSION"
+          done
