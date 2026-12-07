@@ -107,7 +107,7 @@ test('encrypted_SealedAtRest_ConvertedByPrepareBothWays', async () => {
 
   const decrypt = loadStateKeyring({ CONNECTOR_STATE_KEY: key, CONNECTOR_STATE_MODE: 'decrypt' })
   assert.deepEqual(await prepareSessionState(s.sessionDir, decrypt), { ok: true, converted: 1, failed: 0 })
-  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(s.dir, name), 'utf-8')), { id: 'out-1-abc', waMessageId: 'wa-secret-id', at: s.clock.now })
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(s.dir, name), 'utf-8')), { id: 'out-1-abc', state: 'sent', waMessageId: 'wa-secret-id', at: s.clock.now })
 
   assert.deepEqual(await prepareSessionState(s.sessionDir, encrypt), { ok: true, converted: 1, failed: 0 })
   assert.match(fs.readFileSync(path.join(s.dir, name), 'utf-8'), /^qlarenc1:dek:/)
@@ -146,4 +146,62 @@ test('afterADowngradeRemovedTheKey_SessionStillStarts', async () => {
   const result = await prepareSessionState(s.sessionDir, loadStateKeyring({}))
   assert.equal(result.ok, true)
   assert.equal(s.files().length, 1)
+})
+
+test('pending_KnownToTheNextRunInOrder_NotCountedAsSent', () => {
+  const s = setup()
+  const ledger = s.make()
+  ledger.begin('c1', { kind: 'text', to: '1', text: 'a', quotedMessageId: 'q' })
+  s.clock.now++
+  ledger.begin('c2', { kind: 'image', to: '1', imageUrl: 'https://x/p.png', caption: '' })
+  assert.equal(ledger.get('c1'), undefined)
+  const next = s.make()
+  assert.deepEqual(next.pending().map((p) => [p.clientMessageId, p.push.kind]), [['c1', 'text'], ['c2', 'image']])
+  assert.deepEqual(next.pending()[0].push, { kind: 'text', to: '1', text: 'a', quotedMessageId: 'q' })
+})
+
+test('pending_ThenSent_SameFile_NoMessageLeftOnDisk', () => {
+  const s = setup()
+  const ledger = s.make()
+  ledger.begin('c1', { kind: 'text', to: '1', text: 'secret words' })
+  const [name] = s.files()
+  s.clock.now += 10
+  ledger.record('c1', 'wa-1')
+  assert.deepEqual(s.files(), [name])
+  assert.doesNotMatch(fs.readFileSync(path.join(s.dir, name), 'utf-8'), /secret words/)
+  const next = s.make()
+  assert.deepEqual(next.pending(), [])
+  assert.equal(next.get('c1'), 'wa-1')
+})
+
+test('pending_Forgotten_GoneFromDisk', () => {
+  const s = setup()
+  const ledger = s.make()
+  ledger.begin('c1', { kind: 'text', to: '1', text: 'a' })
+  ledger.forget('c1')
+  assert.deepEqual(s.files(), [])
+  assert.deepEqual(s.make().pending(), [])
+})
+
+test('full_PendingKeptWhileSentOnesGo', () => {
+  const s = setup()
+  const ledger = s.make({ maxItems: 2 })
+  ledger.begin('p', { kind: 'text', to: '1', text: 'a' })
+  for (const id of ['c1', 'c2', 'c3']) {
+    s.clock.now++
+    ledger.record(id, `wa-${id}`)
+  }
+  assert.deepEqual(ledger.pending().map((p) => p.clientMessageId), ['p'])
+  assert.deepEqual([ledger.get('c1'), ledger.get('c2'), ledger.get('c3')], [undefined, undefined, 'wa-c3'])
+})
+
+test('pendingWithoutAMessage_NotTrusted', () => {
+  const s = setup()
+  const ledger = s.make()
+  ledger.begin('c1', { kind: 'text', to: '1', text: 'a' })
+  const [name] = s.files()
+  const stored = JSON.parse(fs.readFileSync(path.join(s.dir, name), 'utf-8'))
+  fs.writeFileSync(path.join(s.dir, name), JSON.stringify({ ...stored, push: { kind: 'video', to: '1' } }))
+  assert.deepEqual(s.make().pending(), [])
+  assert.equal(s.errors.length, 1)
 })
