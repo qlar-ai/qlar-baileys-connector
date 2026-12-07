@@ -242,6 +242,57 @@ test('send_PushedAgain_WithTheSameId_GoesToWhatsAppOnce_AndIsReportedAgain', asy
   await session.stop()
 })
 
+test('send_PushedAgainAfterARestart_WithTheSameId_GoesToWhatsAppOnce_AndIsReportedWithTheFirstId', async () => {
+  // Messenger-BE re-pushes a held message for up to 45 s; the connector may have restarted in between.
+  const { session, dataRoot } = newSession()
+  await session.start()
+  was[0].cb.onConnected('62')
+  await connection.handlers.get('SendMessage')!({ to: '1', text: 'once', clientMessageId: 'c1' })
+  await connection.handlers.get('SendImageMessage')!({ to: '1', imageUrl: 'https://x/p.png', clientMessageId: 'c2' })
+  await connection.handlers.get('SendAudioMessage')!({ to: '1', audioBase64: 'AAAA', clientMessageId: 'c3' })
+  await session.shutdown()
+
+  const next = newSession(dataRoot)
+  await next.session.start()
+  was[0].cb.onConnected('62')
+  await connection.handlers.get('SendMessage')!({ to: '1', text: 'once', clientMessageId: 'c1' })
+  await connection.handlers.get('SendImageMessage')!({ to: '1', imageUrl: 'https://x/p.png', clientMessageId: 'c2' })
+  await connection.handlers.get('SendAudioMessage')!({ to: '1', audioBase64: 'AAAA', clientMessageId: 'c3' })
+  await connection.handlers.get('SendMessage')!({ to: '1', text: 'new', clientMessageId: 'c4' })
+
+  assert.deepEqual(was[0].sent, ['new'])
+  assert.deepEqual(connection.calls('MessageSent'), [['s1', 'c1', 'wa-once'], ['s1', 'c2', 'wa-image'], ['s1', 'c4', 'wa-new']])
+  await next.session.stop()
+})
+
+test('send_FailedBeforeARestart_IsTriedAfterIt', async () => {
+  const { session, dataRoot } = newSession()
+  await session.start()
+  was[0].cb.onConnected('62')
+  was[0].sendError = new Error('not on WhatsApp')
+  await connection.handlers.get('SendMessage')!({ to: '1', text: 'x', clientMessageId: 'c1' })
+  await session.shutdown()
+
+  const next = newSession(dataRoot)
+  await next.session.start()
+  was[0].cb.onConnected('62')
+  await connection.handlers.get('SendMessage')!({ to: '1', text: 'x', clientMessageId: 'c1' })
+  assert.deepEqual(was[0].sent, ['x'])
+  await next.session.stop()
+})
+
+test('send_SessionWipedMeanwhile_DirectoryNotRecreated', async () => {
+  const { session, dataRoot } = newSession()
+  await session.start()
+  was[0].cb.onConnected('62')
+  fs.rmSync(path.join(dataRoot, 's1'), { recursive: true, force: true })
+  await connection.handlers.get('SendMessage')!({ to: '1', text: 'x', clientMessageId: 'c1' })
+  await connection.handlers.get('SendMessage')!({ to: '1', text: 'x', clientMessageId: 'c1' })
+  assert.deepEqual(was[0].sent, ['x'])
+  assert.equal(fs.existsSync(path.join(dataRoot, 's1')), false)
+  await session.stop()
+})
+
 test('send_FailedFirst_ASecondPushWithTheSameIdIsTried', async () => {
   const { session } = newSession()
   await session.start()

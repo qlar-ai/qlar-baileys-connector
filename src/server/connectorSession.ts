@@ -8,6 +8,7 @@ import { afterHandshake, newConnectorToken, nextTokenToPresent, registerWithHub,
 import { resolveSessionDir } from './guards'
 import { HubGate } from './hubGate'
 import { InboundOutbox } from './inboundOutbox'
+import { SentLedger } from './sentLedger'
 import { retryUntil } from './retry'
 
 /** Pause between attempts to reach the hub for a restored session; the last value repeats until it answers. */
@@ -23,9 +24,6 @@ const HUB_GATE_TIMEOUT_MS = 30_000
 
 /** How long a message to send waits for the WhatsApp socket (a reconnect, a restart) before it is reported failed. */
 const WA_SEND_WAIT_MS = 60_000
-
-/** How many sent message ids a session remembers, so a message pushed again is not sent again. */
-const SENT_IDS_KEPT = 500
 
 /** How long a logout waits for the WhatsApp socket: without one the device stays linked on the phone. */
 const WA_LOGOUT_WAIT_MS = 15_000
@@ -174,9 +172,11 @@ export class ConnectorSession {
   private waOpened = false
   // Messenger-BE predates MessageFailed.
   private messageFailedUnknown = false
-  // Messages already handed to WhatsApp (or being handed), by Messenger-BE's id for them. Messenger-BE pushes a
-  // message again when it cannot tell whether its first push arrived; this keeps it from reaching WhatsApp twice.
-  private readonly sentById = new Map<string, Promise<string>>()
+  // Messages being handed to WhatsApp right now, by Messenger-BE's id for them. Messenger-BE pushes a message again
+  // when it cannot tell whether its first push arrived; this and the ledger keep it from reaching WhatsApp twice.
+  private readonly sendingById = new Map<string, Promise<string>>()
+  // Messages WhatsApp has taken, by the same id, kept on disk across restarts; opened once the directory is known.
+  private sent: SentLedger | null = null
   private readonly log: Logger
 
   constructor(
@@ -645,21 +645,45 @@ export class ConnectorSession {
   }
 
   /**
-   * Sends a message once per id: a second push of the same id gets the first one's outcome. One that failed may be
-   * tried again. Without an id (an older Messenger-BE) every push is sent.
+   * Sends a message once per id: a second push of the same id gets the first one's outcome, also after a restart.
+   * One that failed may be tried again. Without an id (an older Messenger-BE) every push is sent.
    */
   private sendOnce(clientMessageId: string | undefined, send: () => Promise<string>): Promise<string> {
     if (!clientMessageId) return send()
-    const earlier = this.sentById.get(clientMessageId)
-    if (earlier) {
-      this.log.info({ clientMessageId }, '[hub] message pushed again - not sent again')
-      return earlier
+    const inFlight = this.sendingById.get(clientMessageId)
+    if (inFlight) {
+      this.log.info({ clientMessageId }, '[hub] message pushed again while it is being sent - not sent again')
+      return inFlight
     }
-    const sending = send()
-    this.sentById.set(clientMessageId, sending)
-    sending.catch(() => this.sentById.delete(clientMessageId))
-    if (this.sentById.size > SENT_IDS_KEPT) this.sentById.delete(this.sentById.keys().next().value!)
+    const ledger = this.openSentLedger()
+    const waMessageId = ledger?.get(clientMessageId)
+    if (waMessageId !== undefined) {
+      this.log.info({ clientMessageId }, '[hub] message pushed again - already sent, not sent again')
+      return Promise.resolve(waMessageId)
+    }
+    const sending = send().then((id) => {
+      // Before the caller reports it, so whatever follows (MessageSent, a restart) already finds it.
+      ledger?.record(clientMessageId, id ?? '')
+      return id
+    })
+    this.sendingById.set(clientMessageId, sending)
+    const done = (): void => { this.sendingById.delete(clientMessageId) }
+    sending.then(done, done)
     return sending
+  }
+
+  /** The ledger of sent ids, loaded on first use; null until the session's directory is known. */
+  private openSentLedger(): SentLedger | null {
+    if (!this.sent && this.sessionId) {
+      this.sent = new SentLedger({ sessionDir: this.sessionDir(), log: this.log })
+      try {
+        this.sent.load()
+      } catch (err) {
+        // Its key does not open (or the disk refuses): remember from here on, in memory, rather than refuse to send.
+        this.log.error({ err: (err as Error).message }, '[sent] earlier sent ids could not be read - a message pushed again may be sent again')
+      }
+    }
+    return this.sent
   }
 
   /** The WhatsApp session once its socket is open; throws when it does not open in time. */
