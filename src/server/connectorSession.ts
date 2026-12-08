@@ -1243,6 +1243,9 @@ export class ConnectorSession {
               quotedText: msg.quotedText ?? '',
               isGroup: msg.isGroup ?? false,
               groupName: msg.groupName ?? '',
+              // Null for a DM and for a group whose metadata is not known yet; Messenger-BE reads null
+              // as unknown, which passes the Test server's group-size rule.
+              groupParticipantCount: msg.groupParticipantCount ?? null,
               senderJid: msg.senderJid ?? '',
               senderName: msg.senderName ?? '',
               isAddressedToBot: msg.isAddressedToBot ?? true,

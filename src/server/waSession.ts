@@ -18,6 +18,7 @@ import * as fs from 'fs'
 import * as path from 'path'
 import pino, { Logger } from 'pino'
 import { isIgnorableJid } from './guards'
+import { participantCountAfter, participantCountOf } from './groupSize'
 import { fetchPublicImage } from './safeImage'
 import { useEncryptedMultiFileAuthState } from './encryptedAuthState'
 import { resolveWaVersion } from './waVersion'
@@ -47,6 +48,12 @@ export interface InboundMessage {
   isGroup?: boolean
   /** Group subject, when known. Empty until the metadata lookup has warmed. */
   groupName?: string
+  /**
+   * How many participants the group has, from the cached `groupMetadata`. Null for an individual
+   * chat, and null in a group until the metadata lookup has warmed or when it failed — upstream
+   * reads null as unknown.
+   */
+  groupParticipantCount?: number | null
   /** The individual who actually sent this, which in a group is not `from`. */
   senderJid?: string
   /** That individual's WhatsApp display name. */
@@ -257,6 +264,11 @@ export class WaSession {
   // Group subjects, warmed in the background. A miss just means the first message from a
   // group carries no name — never worth blocking message delivery on a metadata round-trip.
   private readonly groupSubjects = new Map<string, string>()
+  // Participant counts, warmed by the same lookup and kept in step by `group-participants.update`.
+  // A miss is reported upstream as null (unknown), never as zero.
+  private readonly groupSizes = new Map<string, number>()
+  // Groups whose metadata lookup is in flight, so a burst of messages makes one call, not many.
+  private readonly groupLookups = new Set<string>()
   /*
     Display names, learned as people speak.
 
@@ -312,30 +324,42 @@ export class WaSession {
    *
    * Deliberately non-blocking: awaiting `groupMetadata` inside the message handler would let
    * later messages overtake earlier ones. The first message from a group therefore carries an
-   * empty name and every one after it is named.
-   */
-  /**
-   * Returns the cached group subject, kicking off a lookup when it is not known yet.
-   * Deliberately non-blocking so later messages cannot overtake earlier ones.
-   *
-   * A failed or empty lookup **forgets the key** rather than caching the empty string. Reserving
-   * the key and leaving it reserved is what made some groups permanently nameless: the reservation
-   * reads as a cached answer, so a lookup that failed once — a socket mid-reconnect, a rate-limited
-   * metadata call — was never retried for the life of the process.
+   * empty name (and an unknown participant count) and every one after it is named.
    */
   private groupSubject(jid: string): string {
-    const cached = this.groupSubjects.get(jid)
+    this.warmGroup(jid)
 
-    if (cached) return cached
+    return this.groupSubjects.get(jid) ?? ''
+  }
 
-    // No socket, no lookup — and no reservation either, or the next message would read the
-    // reservation as a cached answer and never try again.
-    if (!this.socket) return ''
+  /**
+   * Returns the cached participant count, kicking off the same lookup as `groupSubject` when it is
+   * not known yet. Null means unknown — the first message from a group, or a lookup that failed.
+   */
+  private groupParticipantCount(jid: string): number | null {
+    this.warmGroup(jid)
 
-    // A reservation only while a lookup is genuinely in flight.
-    if (cached === '') return ''
+    return this.groupSizes.get(jid) ?? null
+  }
 
-    this.groupSubjects.set(jid, '')
+  /**
+   * Fetches a group's metadata in the background unless both its subject and its participant count
+   * are already known or a lookup is already in flight.
+   *
+   * A failed or empty lookup caches nothing, so the next message retries. (Reserving the key with an
+   * empty subject once made some groups permanently nameless: the reservation read as a cached
+   * answer.) In-flight lookups live in their own set for the same reason, and because the subject
+   * can be known while the count is not.
+   */
+  private warmGroup(jid: string): void {
+    if (this.groupSubjects.get(jid) && this.groupSizes.has(jid)) return
+
+    // No socket, no lookup — the next message tries again.
+    if (!this.socket) return
+
+    if (this.groupLookups.has(jid)) return
+
+    this.groupLookups.add(jid)
 
     void this.socket
       .groupMetadata(jid)
@@ -345,28 +369,32 @@ export class WaSession {
         // has said nothing — and a saved contact was never required for that, only the jid.
         this.rememberParticipants(meta?.participants)
 
+        const count = participantCountOf(meta)
+
+        if (count === undefined) this.groupSizes.delete(jid)
+        else this.groupSizes.set(jid, count)
+
         const subject = meta?.subject ?? ''
 
         if (subject) {
           this.groupSubjects.set(jid, subject)
-          this.log.info({ jid, subject }, '[wa] group subject resolved')
+          this.log.info({ jid, subject, participants: count }, '[wa] group metadata resolved')
           return
         }
 
-        // Resolved to nothing. Forgotten rather than cached, so a group renamed after a blank
-        // answer eventually gets its name.
+        // Resolved to no name. Not cached, so a group renamed after a blank answer eventually gets
+        // its name; the count, if any, is kept.
         this.groupSubjects.delete(jid)
       })
       .catch((err) => {
-        // Dropped so the next message retries. This is the line that was missing.
-        this.groupSubjects.delete(jid)
+        // A count known before is dropped too: better unknown than stale.
+        this.groupSizes.delete(jid)
         this.log.warn(
           { err, jid },
           '[wa] group metadata lookup failed — will retry on the next message',
         )
       })
-
-    return ''
+      .finally(() => this.groupLookups.delete(jid))
   }
 
   /**
@@ -888,6 +916,9 @@ export class WaSession {
           senderJid: isGroup ? (msg.key.participant ?? '') : from,
           senderName: msg.pushName ?? '',
           groupName: isGroup ? this.groupSubject(from) : '',
+          // Null in a DM, and null in a group until the metadata has warmed. Upstream reads null as
+          // unknown.
+          groupParticipantCount: isGroup ? this.groupParticipantCount(from) : null,
           // Individual chats are always addressed to the bot; groups have to earn it. The other
           // two are group-only by nature — in a one-to-one chat there is nobody else to aim at.
           ...addressing,
@@ -911,6 +942,47 @@ export class WaSession {
         .catch((err) => this.log.error({ err }, '[in] ✖ inbound batch failed'))
         .finally(() => this.handling.delete(work))
       this.handling.add(work)
+    })
+
+    /*
+      Keeps the cached participant count honest between lookups. Adjusted in place rather than
+      re-fetched, so a busy group costs no extra metadata calls. When the bot itself is removed the
+      group is forgotten: if it is re-added, a fresh lookup starts from scratch.
+    */
+    socket.ev.on('group-participants.update', (event) => {
+      const jid = event.id
+      if (!jid) return
+
+      const participants: unknown[] = event.participants ?? []
+      // Baileys has carried both bare jids and participant objects here across versions.
+      const ids = participants.map((p) => (typeof p === 'string' ? p : ((p as { id?: string })?.id ?? '')))
+
+      if (event.action === 'remove' && ids.some((id) => this.isSelf(id))) {
+        this.groupSizes.delete(jid)
+        this.groupSubjects.delete(jid)
+        return
+      }
+
+      const next = participantCountAfter(this.groupSizes.get(jid), event.action, participants.length)
+
+      if (next === undefined) return
+
+      this.groupSizes.set(jid, next)
+      this.log.info({ jid, action: event.action, participants: next }, '[wa] group participants updated')
+    })
+
+    // Subject renames and, when WhatsApp sends one, a fresh participant list or size.
+    socket.ev.on('groups.update', (updates) => {
+      for (const update of updates) {
+        const jid = update.id
+        if (!jid) continue
+
+        if (update.subject) this.groupSubjects.set(jid, update.subject)
+
+        // A partial update with neither a list nor a size says nothing about the count.
+        const count = participantCountOf(update)
+        if (count !== undefined) this.groupSizes.set(jid, count)
+      }
     })
 
     // Reactions ride their own event. They carry no text, so the handler above discards them
