@@ -148,6 +148,19 @@ test('inbound_HubAway_KeptAndDeliveredAfterReRegistering', async () => {
   await session.stop()
 })
 
+test('inbound_GroupParticipantCount_ForwardedAndNullWhenUnknown', async () => {
+  const { session } = newSession()
+  await session.start()
+  was[0].cb.onConnected('62')
+  was[0].cb.onMessage({ ...message('g1'), from: '1@g.us', isGroup: true, groupParticipantCount: 12 })
+  was[0].cb.onMessage({ ...message('g2'), from: '1@g.us', isGroup: true })
+  was[0].cb.onMessage(message('dm'))
+  await tick()
+  const counts = connection.calls('MessageInbound').map(([p]) => (p as { groupParticipantCount: unknown }).groupParticipantCount)
+  assert.deepEqual(counts, [12, null, null])
+  await session.stop()
+})
+
 test('shutdown_NeverLogsOut_KeepsUndeliveredInbound_NextRunDelivers', async () => {
   const { session, dataRoot, outboxDir, closed } = newSession()
   await session.start()
