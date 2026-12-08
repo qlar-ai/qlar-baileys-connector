@@ -8,6 +8,7 @@ import { afterHandshake, newConnectorToken, nextTokenToPresent, registerWithHub,
 import { resolveSessionDir } from './guards'
 import { HubGate } from './hubGate'
 import { InboundOutbox } from './inboundOutbox'
+import { PendingPush, SentLedger } from './sentLedger'
 import { retryUntil } from './retry'
 
 /** Pause between attempts to reach the hub for a restored session; the last value repeats until it answers. */
@@ -24,14 +25,20 @@ const HUB_GATE_TIMEOUT_MS = 30_000
 /** How long a message to send waits for the WhatsApp socket (a reconnect, a restart) before it is reported failed. */
 const WA_SEND_WAIT_MS = 60_000
 
-/** How many sent message ids a session remembers, so a message pushed again is not sent again. */
-const SENT_IDS_KEPT = 500
+/**
+ * How long after its push a message an earlier run did not get to WhatsApp is still sent; then it is reported
+ * failed instead. Covers a restart and the reconnect after it, not an outage: an answer minutes late is worse than
+ * one Messenger-BE says did not go.
+ */
+const PENDING_MAX_AGE_MS = 5 * 60_000
 
 /** How long a logout waits for the WhatsApp socket: without one the device stays linked on the phone. */
 const WA_LOGOUT_WAIT_MS = 15_000
 /** The same for a Logout pushed over the hub: nobody waits for its answer, so it can wait longer. */
 const WA_LOGOUT_PUSH_WAIT_MS = 10 * 60_000
 
+/** How long an orderly stop waits for messages WhatsApp is being handed right now; the rest waits for the next run. */
+const SHUTDOWN_SEND_WAIT_MS = 2_000
 /** How long an orderly stop waits for inbound media being handled, then for the hub to take what is queued. */
 const SHUTDOWN_WAIT_MS = 4_000
 const SHUTDOWN_FLUSH_MS = 2_000
@@ -174,9 +181,15 @@ export class ConnectorSession {
   private waOpened = false
   // Messenger-BE predates MessageFailed.
   private messageFailedUnknown = false
-  // Messages already handed to WhatsApp (or being handed), by Messenger-BE's id for them. Messenger-BE pushes a
-  // message again when it cannot tell whether its first push arrived; this keeps it from reaching WhatsApp twice.
-  private readonly sentById = new Map<string, Promise<string>>()
+  // Messages being handed to WhatsApp right now, by Messenger-BE's id for them. Messenger-BE pushes a message again
+  // when it cannot tell whether its first push arrived; this and the ledger keep it from reaching WhatsApp twice.
+  private readonly sendingById = new Map<string, Promise<string>>()
+  // Messages being sent and sent, by the same id, kept on disk across restarts; opened once the directory is known.
+  private sent: SentLedger | null = null
+  // What an earlier run left unsent has been taken up (once per process).
+  private resumed = false
+  // Calls handing a message to WhatsApp right now: an orderly stop lets them finish before it closes the socket.
+  private readonly waCalls = new Set<Promise<unknown>>()
   private readonly log: Logger
 
   constructor(
@@ -307,26 +320,12 @@ export class ConnectorSession {
       'SendMessage',
       async (payload: { to: string; text: string; quotedMessageId?: string; clientMessageId?: string }) => {
         if (!payload?.to || payload?.text == null) return
-        let waMessageId: string
-        try {
-          waMessageId = await this.sendOnce(payload.clientMessageId, async () =>
-            (await this.openWa()).sendMessage(payload.to, payload.text, payload.quotedMessageId))
-        } catch (err) {
-          this.log.error({ err, to: payload.to }, '[hub] send failed')
-          await this.reportSendFailed(connection, payload.clientMessageId, err)
-          return
-        }
-
-        // Reporting the real id back is what lets Messenger-BE recognise a reaction that later
-        // lands on this message. Best-effort: the message itself has already been delivered, so a
-        // failure here costs the ability to answer a reaction, not the answer.
-        if (payload.clientMessageId && waMessageId && this.sessionId) {
-          try {
-            await this.hubInvoke(connection, 'MessageSent', this.sessionId, payload.clientMessageId, waMessageId)
-          } catch (err) {
-            this.log.warn({ err, waMessageId }, '[hub] MessageSent failed — reactions on this message cannot be traced')
-          }
-        }
+        await this.deliver(payload.clientMessageId, {
+          kind: 'text',
+          to: payload.to,
+          text: payload.text,
+          ...(payload.quotedMessageId ? { quotedMessageId: payload.quotedMessageId } : {}),
+        })
       },
     )
 
@@ -358,24 +357,12 @@ export class ConnectorSession {
       'SendImageMessage',
       async (payload: { to: string; imageUrl: string; caption?: string; clientMessageId?: string }) => {
         if (!payload?.to || !payload?.imageUrl) return
-
-        let waMessageId: string
-        try {
-          waMessageId = await this.sendOnce(payload.clientMessageId, async () =>
-            (await this.openWa()).sendImageMessage(payload.to, payload.imageUrl, payload.caption ?? ''))
-        } catch (err) {
-          this.log.error({ err, to: payload.to, imageUrl: payload.imageUrl }, '[hub] send picture failed')
-          await this.reportSendFailed(connection, payload.clientMessageId, err)
-          return
-        }
-
-        try {
-          if (waMessageId && payload.clientMessageId) {
-            await this.hubInvoke(connection, 'MessageSent', this.sessionId, payload.clientMessageId, waMessageId)
-          }
-        } catch (err) {
-          this.log.warn({ err, waMessageId }, '[hub] MessageSent failed — reactions on this picture cannot be traced')
-        }
+        await this.deliver(payload.clientMessageId, {
+          kind: 'image',
+          to: payload.to,
+          imageUrl: payload.imageUrl,
+          caption: payload.caption ?? '',
+        })
       },
     )
 
@@ -395,15 +382,15 @@ export class ConnectorSession {
       async (payload: { to: string; audioBase64: string; seconds?: number; mimeType?: string; clientMessageId?: string }) => {
         if (!payload?.to || !payload?.audioBase64) return
         try {
-          await this.sendOnce(payload.clientMessageId, async () => {
-            await (await this.openWa()).sendAudioMessage(
+          await this.sendOnce(payload.clientMessageId, undefined, () => this.withWa(WA_SEND_WAIT_MS, async (wa) => {
+            await wa.sendAudioMessage(
               payload.to,
               payload.audioBase64,
               payload.seconds ?? 0,
               payload.mimeType ?? 'audio/ogg; codecs=opus',
             )
             return ''
-          })
+          }))
         } catch (err) {
           this.log.error({ err, to: payload.to }, '[hub] send voice note failed')
         }
@@ -632,6 +619,8 @@ export class ConnectorSession {
       await connection.stop().catch(() => { /* ignore */ })
       return
     }
+    // Before the hub can push anything: a push of a message left unsent joins it instead of going out twice.
+    this.resumePending()
     // Restored session - re-register straight away.
     if (!(await this.handshake(connection))) return
     if (this.cancelled) return
@@ -645,26 +634,127 @@ export class ConnectorSession {
   }
 
   /**
-   * Sends a message once per id: a second push of the same id gets the first one's outcome. One that failed may be
-   * tried again. Without an id (an older Messenger-BE) every push is sent.
+   * Hands a text or a picture to WhatsApp once per id and reports how it went: MessageSent with WhatsApp's id, or
+   * MessageFailed. One that could not go because this process is stopping is neither: it stays on disk and the next
+   * run sends it.
    */
-  private sendOnce(clientMessageId: string | undefined, send: () => Promise<string>): Promise<string> {
-    if (!clientMessageId) return send()
-    const earlier = this.sentById.get(clientMessageId)
-    if (earlier) {
-      this.log.info({ clientMessageId }, '[hub] message pushed again - not sent again')
-      return earlier
+  private async deliver(clientMessageId: string | undefined, push: PendingPush, waitMs = WA_SEND_WAIT_MS): Promise<void> {
+    let waMessageId: string
+    try {
+      waMessageId = await this.sendOnce(clientMessageId, push, () => this.withWa(waitMs, (wa) =>
+        push.kind === 'image'
+          ? wa.sendImageMessage(push.to, push.imageUrl, push.caption ?? '')
+          : wa.sendMessage(push.to, push.text, push.quotedMessageId)))
+    } catch (err) {
+      if (this.cancelled && clientMessageId && this.sent?.pending().some((p) => p.clientMessageId === clientMessageId)) {
+        this.log.warn({ clientMessageId, to: push.to }, '[hub] stopping before the message reached WhatsApp - kept, the next run sends it')
+        return
+      }
+      if (push.kind === 'image') this.log.error({ err, to: push.to, imageUrl: push.imageUrl }, '[hub] send picture failed')
+      else this.log.error({ err, to: push.to }, '[hub] send failed')
+      await this.reportSendFailed(clientMessageId, err)
+      return
     }
-    const sending = send()
-    this.sentById.set(clientMessageId, sending)
-    sending.catch(() => this.sentById.delete(clientMessageId))
-    if (this.sentById.size > SENT_IDS_KEPT) this.sentById.delete(this.sentById.keys().next().value!)
+
+    // Reporting the real id back is what lets Messenger-BE recognise a reaction that later
+    // lands on this message. Best-effort: the message itself has already been delivered, so a
+    // failure here costs the ability to answer a reaction, not the answer.
+    if (clientMessageId && waMessageId && this.sessionId) {
+      try {
+        await this.hubInvoke(this.connection, 'MessageSent', this.sessionId, clientMessageId, waMessageId)
+      } catch (err) {
+        this.log.warn({ err, waMessageId }, '[hub] MessageSent failed — reactions on this message cannot be traced')
+      }
+    }
+  }
+
+  /**
+   * Sends a message once per id: a second push of the same id gets the first one's outcome, also after a restart.
+   * With `push` the message is on disk until WhatsApp has it, so a run that stops first leaves it to the next one.
+   * One that failed may be tried again. Without an id (an older Messenger-BE) every push is sent.
+   */
+  private sendOnce(clientMessageId: string | undefined, push: PendingPush | undefined, send: () => Promise<string>): Promise<string> {
+    if (!clientMessageId) return send()
+    const inFlight = this.sendingById.get(clientMessageId)
+    if (inFlight) {
+      this.log.info({ clientMessageId }, '[hub] message pushed again while it is being sent - not sent again')
+      return inFlight
+    }
+    const ledger = this.openSentLedger()
+    const waMessageId = ledger?.get(clientMessageId)
+    if (waMessageId !== undefined) {
+      this.log.info({ clientMessageId }, '[hub] message pushed again - already sent, not sent again')
+      return Promise.resolve(waMessageId)
+    }
+    if (push) ledger?.begin(clientMessageId, push)
+    const sending = send().then(
+      (id) => {
+        // Before the caller reports it, so whatever follows (MessageSent, a restart) already finds it.
+        ledger?.record(clientMessageId, id ?? '')
+        return id
+      },
+      (err) => {
+        // Stopping: left on disk for the next run. Otherwise it is reported failed and may be pushed again.
+        if (!this.cancelled) ledger?.forget(clientMessageId)
+        throw err
+      },
+    )
+    this.sendingById.set(clientMessageId, sending)
+    const done = (): void => { this.sendingById.delete(clientMessageId) }
+    sending.then(done, done)
     return sending
   }
 
+  /** The ledger of sent ids, loaded on first use; null until the session's directory is known. */
+  private openSentLedger(): SentLedger | null {
+    if (!this.sent && this.sessionId) {
+      this.sent = new SentLedger({ sessionDir: this.sessionDir(), log: this.log })
+      try {
+        this.sent.load()
+      } catch (err) {
+        // Its key does not open (or the disk refuses): remember from here on, in memory, rather than refuse to send.
+        this.log.error({ err: (err as Error).message }, '[sent] earlier sent ids could not be read - a message pushed again may be sent again')
+      }
+    }
+    return this.sent
+  }
+
+  /**
+   * Sends what an earlier run took from Messenger-BE but did not get to WhatsApp, in the order it came, ahead of
+   * anything pushed now. One too old for that is reported failed and forgotten.
+   */
+  private resumePending(): void {
+    if (this.resumed) return
+    this.resumed = true
+    const ledger = this.openSentLedger()
+    for (const { clientMessageId, push, at } of ledger?.pending() ?? []) {
+      const waitMs = at + PENDING_MAX_AGE_MS - Date.now()
+      if (waitMs <= 0) {
+        this.log.error({ clientMessageId, to: push.to }, '[hub] a message left unsent by the last run is too old to send - reported failed')
+        ledger!.forget(clientMessageId)
+        void this.reportSendFailed(clientMessageId, new Error('The connector restarted and the message was too old to send afterwards.'))
+        continue
+      }
+      this.log.info({ clientMessageId, to: push.to }, '[hub] sending a message the last run did not get to WhatsApp')
+      void this.deliver(clientMessageId, push, waitMs)
+    }
+  }
+
+  /** Runs `call` on the WhatsApp session once its socket is open; an orderly stop waits for it to finish. */
+  private async withWa<T>(waitMs: number, call: (wa: WaSession) => Promise<T>): Promise<T> {
+    const wa = await this.openWa(waitMs)
+    // Stopping: the socket is about to close, and this one is on disk for the next run.
+    if (this.cancelled) throw new Error('The connector is stopping')
+    const calling = call(wa)
+    this.waCalls.add(calling)
+    const done = (): void => { this.waCalls.delete(calling) }
+    calling.then(done, done)
+    return calling
+  }
+
   /** The WhatsApp session once its socket is open; throws when it does not open in time. */
-  private async openWa(): Promise<WaSession> {
-    if (!(await this.waGate.wait(WA_SEND_WAIT_MS)) || !this.wa) throw new Error('WhatsApp is not connected')
+  private async openWa(waitMs = WA_SEND_WAIT_MS): Promise<WaSession> {
+    if (!(await this.waGate.wait(waitMs)) || !this.wa) throw new Error('WhatsApp is not connected')
     return this.wa
   }
 
@@ -672,11 +762,11 @@ export class ConnectorSession {
    * Tell Messenger-BE a message it pushed here did not reach WhatsApp. Its own hub method, like the
    * Declare* ones: a Messenger-BE that predates it answers that it does not exist, and is not asked again.
    */
-  private async reportSendFailed(connection: signalR.HubConnection, clientMessageId: string | undefined, cause: unknown): Promise<void> {
+  private async reportSendFailed(clientMessageId: string | undefined, cause: unknown): Promise<void> {
     if (!this.sessionId || this.cancelled || this.messageFailedUnknown) return
     const reason = (cause instanceof Error ? cause.message : String(cause)).slice(0, 200)
     try {
-      await this.hubInvoke(connection, 'MessageFailed', this.sessionId, clientMessageId ?? '', reason)
+      await this.hubInvoke(this.connection, 'MessageFailed', this.sessionId, clientMessageId ?? '', reason)
     } catch (err) {
       if (/method does not exist/i.test(err instanceof Error ? err.message : String(err))) this.messageFailedUnknown = true
       this.log.warn({ err }, '[hub] MessageFailed could not be reported')
@@ -1331,6 +1421,15 @@ export class ConnectorSession {
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer)
       this.reconnectTimer = null
+    }
+    // Nothing new goes to WhatsApp (what waits stays on disk for the next run); what is on its way finishes first,
+    // so the socket never closes under a message WhatsApp may or may not have taken.
+    this.waGate.close()
+    if (this.waCalls.size > 0) {
+      await Promise.race([
+        Promise.allSettled([...this.waCalls]),
+        new Promise((resolve) => setTimeout(resolve, SHUTDOWN_SEND_WAIT_MS)),
+      ])
     }
     const wa = this.wa
     wa?.stop()

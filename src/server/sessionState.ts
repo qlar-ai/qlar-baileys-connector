@@ -17,14 +17,15 @@ import {
 
 /*
   One session's state at rest: `<dataRoot>/<sessionId>/` holding `meta.json`, `wa_session/*.json`
-  (Baileys auth files), `outbox/*.json` (messages Messenger-BE has not taken yet, see inboundOutbox)
-  and, once encryption has been used, `state.key` (the session data key wrapped by the KEK). Everything here reads both formats; what it writes depends on the keyring mode.
+  (Baileys auth files), `outbox/*.json` (messages Messenger-BE has not taken yet, see inboundOutbox),
+  `sent/*.json` (ids of messages already sent to WhatsApp, see sentLedger) and, once encryption has been used, `state.key` (the session data key wrapped by the KEK). Everything here reads both formats; what it writes depends on the keyring mode.
 
   Fail safe for customer sessions: nothing here deletes or overwrites a file it could not read back.
 */
 
 export const WA_DIR = 'wa_session'
 export const OUTBOX_DIR = 'outbox'
+export const SENT_DIR = 'sent'
 export const META_FILE = 'meta.json'
 export const KEY_FILE = 'state.key'
 export const TOKEN_FIELDS = ['connectorToken', 'pendingConnectorToken'] as const
@@ -274,16 +275,17 @@ export type PrepareResult =
   | { ok: false; reason: string }
 
 interface Inventory {
-  /** `name` is the place the content is sealed for: the bare file name in wa_session, `outbox/<file>` there. */
+  /** `name` is the place the content is sealed for: the bare file name in wa_session, `outbox/<file>` or `sent/<file>` there. */
   files: { name: string; path: string; content: string }[]
   meta?: Record<string, unknown>
+  /** Encrypted files a session cannot do without: `sent/` is not counted, it only matters for seconds (see sentLedger). */
   encryptedFiles: number
   encryptedFields: number
 }
 
 async function inventory(sessionDir: string, log: StateLog): Promise<Inventory> {
   const files: Inventory['files'] = []
-  for (const dir of [WA_DIR, OUTBOX_DIR]) {
+  for (const dir of [WA_DIR, OUTBOX_DIR, SENT_DIR]) {
     let entries: fs.Dirent[] = []
     try {
       entries = await fsp.readdir(path.join(sessionDir, dir), { withFileTypes: true })
@@ -313,7 +315,7 @@ async function inventory(sessionDir: string, log: StateLog): Promise<Inventory> 
   return {
     files,
     meta,
-    encryptedFiles: files.filter((f) => isEnvelope(f.content)).length,
+    encryptedFiles: files.filter((f) => !f.name.startsWith(`${SENT_DIR}/`) && isEnvelope(f.content)).length,
     encryptedFields: meta ? TOKEN_FIELDS.filter((f) => typeof meta![f] === 'string' && isEnvelope(meta![f] as string)).length : 0,
   }
 }

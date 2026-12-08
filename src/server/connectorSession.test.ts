@@ -34,6 +34,9 @@ class FakeWa {
   stopped = 0
   loggedOut = 0
   sendError: Error | undefined
+  /** Resolves a text send; replaced to hold one up. */
+  sendGate: Promise<void> = Promise.resolve()
+  events: string[] = []
   connectedPhoneNumber: string | null = null
   constructor() { was.push(this) }
   async start(cb: unknown): Promise<void> { this.cb = cb }
@@ -45,13 +48,18 @@ class FakeWa {
     this.sent.push('audio')
   }
   async sendMessage(_to: string, text: string): Promise<string> {
+    await this.sendGate
     if (this.sendError) throw this.sendError
     this.sent.push(text)
+    this.events.push('sent ' + text)
     return 'wa-' + text
   }
   async settled(): Promise<void> { /* nothing in flight */ }
   async logout(): Promise<void> { this.loggedOut++ }
-  stop(): void { this.stopped++ }
+  stop(): void {
+    this.stopped++
+    this.events.push('stopped')
+  }
 }
 const was: FakeWa[] = []
 let connection: FakeConnection
@@ -74,6 +82,8 @@ const origLoad = (Module as any)._load
 process.env.LOG_LEVEL = 'silent'
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const { ConnectorSession } = require('./connectorSession') as typeof import('./connectorSession')
+// eslint-disable-next-line @typescript-eslint/no-var-requires
+const { SentLedger } = require('./sentLedger') as typeof import('./sentLedger')
 
 const tick = (ms = 15) => new Promise((resolve) => setTimeout(resolve, ms))
 
@@ -255,6 +265,57 @@ test('send_PushedAgain_WithTheSameId_GoesToWhatsAppOnce_AndIsReportedAgain', asy
   await session.stop()
 })
 
+test('send_PushedAgainAfterARestart_WithTheSameId_GoesToWhatsAppOnce_AndIsReportedWithTheFirstId', async () => {
+  // Messenger-BE re-pushes a held message for up to 45 s; the connector may have restarted in between.
+  const { session, dataRoot } = newSession()
+  await session.start()
+  was[0].cb.onConnected('62')
+  await connection.handlers.get('SendMessage')!({ to: '1', text: 'once', clientMessageId: 'c1' })
+  await connection.handlers.get('SendImageMessage')!({ to: '1', imageUrl: 'https://x/p.png', clientMessageId: 'c2' })
+  await connection.handlers.get('SendAudioMessage')!({ to: '1', audioBase64: 'AAAA', clientMessageId: 'c3' })
+  await session.shutdown()
+
+  const next = newSession(dataRoot)
+  await next.session.start()
+  was[0].cb.onConnected('62')
+  await connection.handlers.get('SendMessage')!({ to: '1', text: 'once', clientMessageId: 'c1' })
+  await connection.handlers.get('SendImageMessage')!({ to: '1', imageUrl: 'https://x/p.png', clientMessageId: 'c2' })
+  await connection.handlers.get('SendAudioMessage')!({ to: '1', audioBase64: 'AAAA', clientMessageId: 'c3' })
+  await connection.handlers.get('SendMessage')!({ to: '1', text: 'new', clientMessageId: 'c4' })
+
+  assert.deepEqual(was[0].sent, ['new'])
+  assert.deepEqual(connection.calls('MessageSent'), [['s1', 'c1', 'wa-once'], ['s1', 'c2', 'wa-image'], ['s1', 'c4', 'wa-new']])
+  await next.session.stop()
+})
+
+test('send_FailedBeforeARestart_IsTriedAfterIt', async () => {
+  const { session, dataRoot } = newSession()
+  await session.start()
+  was[0].cb.onConnected('62')
+  was[0].sendError = new Error('not on WhatsApp')
+  await connection.handlers.get('SendMessage')!({ to: '1', text: 'x', clientMessageId: 'c1' })
+  await session.shutdown()
+
+  const next = newSession(dataRoot)
+  await next.session.start()
+  was[0].cb.onConnected('62')
+  await connection.handlers.get('SendMessage')!({ to: '1', text: 'x', clientMessageId: 'c1' })
+  assert.deepEqual(was[0].sent, ['x'])
+  await next.session.stop()
+})
+
+test('send_SessionWipedMeanwhile_DirectoryNotRecreated', async () => {
+  const { session, dataRoot } = newSession()
+  await session.start()
+  was[0].cb.onConnected('62')
+  fs.rmSync(path.join(dataRoot, 's1'), { recursive: true, force: true })
+  await connection.handlers.get('SendMessage')!({ to: '1', text: 'x', clientMessageId: 'c1' })
+  await connection.handlers.get('SendMessage')!({ to: '1', text: 'x', clientMessageId: 'c1' })
+  assert.deepEqual(was[0].sent, ['x'])
+  assert.equal(fs.existsSync(path.join(dataRoot, 's1')), false)
+  await session.stop()
+})
+
 test('send_FailedFirst_ASecondPushWithTheSameIdIsTried', async () => {
   const { session } = newSession()
   await session.start()
@@ -265,4 +326,88 @@ test('send_FailedFirst_ASecondPushWithTheSameIdIsTried', async () => {
   await connection.handlers.get('SendMessage')!({ to: '1', text: 'x', clientMessageId: 'c1' })
   assert.deepEqual(was[0].sent, ['x'])
   await session.stop()
+})
+
+test('send_WaitingForWhatsAppWhenTheProcessStops_NotReportedFailed_SentByTheNextRunFirst', async () => {
+  const { session, dataRoot } = newSession()
+  await session.start()
+  const waiting = connection.handlers.get('SendMessage')!({ to: '1', text: 'x', clientMessageId: 'c1' })
+  await tick()
+  await session.shutdown()
+  await waiting
+  assert.deepEqual(was[0].sent, [])
+  assert.deepEqual(connection.calls('MessageFailed'), [])
+
+  const next = newSession(dataRoot)
+  await next.session.start()
+  void connection.handlers.get('SendMessage')!({ to: '1', text: 'y', clientMessageId: 'c2' })
+  // Messenger-BE may push it again as well: still once.
+  void connection.handlers.get('SendMessage')!({ to: '1', text: 'x', clientMessageId: 'c1' })
+  await tick()
+  was[0].cb.onConnected('62')
+  await tick()
+  assert.deepEqual(was[0].sent, ['x', 'y'])
+  assert.deepEqual(connection.calls('MessageSent').map((a) => a[1]), ['c1', 'c1', 'c2'])
+  await next.session.stop()
+})
+
+test('send_PushedWhileTheProcessStops_SentByTheNextRun', async () => {
+  const { session, dataRoot } = newSession()
+  await session.start()
+  was[0].cb.onConnected('62')
+  const stopping = session.shutdown()
+  const pushed = connection.handlers.get('SendImageMessage')!({ to: '1', imageUrl: 'https://x/p.png', clientMessageId: 'c1' })
+  await stopping
+  await pushed
+  assert.deepEqual(was[0].sent, [])
+  assert.deepEqual(connection.calls('MessageFailed'), [])
+
+  const next = newSession(dataRoot)
+  await next.session.start()
+  was[0].cb.onConnected('62')
+  await tick()
+  assert.deepEqual(was[0].sent, ['image'])
+  assert.deepEqual(connection.calls('MessageSent'), [['s1', 'c1', 'wa-image']])
+  await next.session.stop()
+})
+
+test('send_InFlightToWhatsAppWhenTheProcessStops_FinishesBeforeTheSocketCloses_NotSentAgain', async () => {
+  const { session, dataRoot } = newSession()
+  await session.start()
+  was[0].cb.onConnected('62')
+  let release!: () => void
+  was[0].sendGate = new Promise((resolve) => { release = resolve })
+  const sending = connection.handlers.get('SendMessage')!({ to: '1', text: 'x', clientMessageId: 'c1' })
+  await tick()
+  const stopping = session.shutdown()
+  await tick()
+  release()
+  await stopping
+  await sending
+  assert.deepEqual(was[0].events.slice(0, 2), ['sent x', 'stopped'])
+
+  const next = newSession(dataRoot)
+  await next.session.start()
+  was[0].cb.onConnected('62')
+  await connection.handlers.get('SendMessage')!({ to: '1', text: 'x', clientMessageId: 'c1' })
+  await tick()
+  assert.deepEqual(was[0].sent, [])
+  await next.session.stop()
+})
+
+test('send_LeftByAnEarlierRun_TooOld_ReportedFailed_NotSent', async () => {
+  const { dataRoot } = newSession()
+  const ledger = new SentLedger({ sessionDir: path.join(dataRoot, 's1'), log: { info() {}, warn() {}, error() {} }, now: () => Date.now() - 6 * 60_000 })
+  ledger.begin('c1', { kind: 'text', to: '1', text: 'old' })
+
+  const next = newSession(dataRoot)
+  await next.session.start()
+  was[0].cb.onConnected('62')
+  await tick()
+  assert.deepEqual(was[0].sent, [])
+  assert.deepEqual(connection.calls('MessageFailed').map((a) => a[1]), ['c1'])
+  // Forgotten: Messenger-BE may still push it on purpose.
+  await connection.handlers.get('SendMessage')!({ to: '1', text: 'old', clientMessageId: 'c1' })
+  assert.deepEqual(was[0].sent, ['old'])
+  await next.session.stop()
 })
