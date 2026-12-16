@@ -1,6 +1,8 @@
 # Publishes a connector release when a version tag is pushed:
 #   - the Docker image ghcr.io/qlar-ai/qlar-connector:<version>  (never :latest: the Qlar CMS pins a version)
+#     for linux/amd64 and linux/arm64 (many VPS plans are ARM)
 #   - qlar-connector.cjs, the single-file bundle for `node qlar-connector.cjs`, with its SHA-256
+#   - install.sh, the VPS installer (scripts/install.sh with this version filled in), with its SHA-256
 #
 # The tag must equal the version in package.json.
 
@@ -39,12 +41,26 @@ jobs:
 
       - run: npm test
 
+      - name: Check the VPS installer
+        run: shellcheck scripts/install.sh
+
       - name: Build the bundle and its checksum
         run: |
           npm run bundle
           cp dist-bundle/qlar-connector.cjs .
           sha256sum qlar-connector.cjs > qlar-connector.sha256
           cat qlar-connector.sha256
+
+      - name: Fill the version into the VPS installer
+        run: |
+          sed "s/__CONNECTOR_VERSION__/${{ steps.version.outputs.number }}/" scripts/install.sh > install.sh
+          if grep -q "__CONNECTOR_VERSION__" install.sh; then
+            echo "::error::install.sh still holds the version placeholder"; exit 1
+          fi
+          sha256sum install.sh > install.sh.sha256
+          cat install.sh.sha256
+
+      - uses: docker/setup-qemu-action@v3
 
       - uses: docker/setup-buildx-action@v3
 
@@ -59,6 +75,7 @@ jobs:
         with:
           context: .
           file: Dockerfile.selfhosted
+          platforms: linux/amd64,linux/arm64
           push: true
           build-args: |
             VERSION=${{ steps.version.outputs.number }}
@@ -71,4 +88,6 @@ jobs:
           files: |
             qlar-connector.cjs
             qlar-connector.sha256
+            install.sh
+            install.sh.sha256
           generate_release_notes: true
