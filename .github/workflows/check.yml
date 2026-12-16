@@ -1,0 +1,52 @@
+# Checks a pull request before it is merged, so a release tag never meets a problem first:
+#   - the tests and the bundle;
+#   - shellcheck on the VPS installer;
+#   - the self-hosted image builds for linux/amd64 and linux/arm64 (built, not pushed).
+
+name: Check
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+
+      - run: npm ci
+
+      - run: npm test
+
+      - run: npm run bundle
+
+      - name: Check the VPS installer
+        run: shellcheck scripts/install.sh
+
+  image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-qemu-action@v3
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build the self-hosted image for both architectures
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: Dockerfile.selfhosted
+          platforms: linux/amd64,linux/arm64
+          push: false
+          build-args: |
+            VERSION=check

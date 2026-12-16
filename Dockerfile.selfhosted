@@ -6,7 +6,9 @@
 # The hosted multi-session server uses ./Dockerfile instead.
 
 # ---------- build stage ----------
-FROM node:24-slim AS build
+# Runs on the builder's own platform: the compiled JavaScript is the same for every architecture,
+# so only the runtime stage is built per platform (linux/amd64 and linux/arm64).
+FROM --platform=$BUILDPLATFORM node:24-slim AS build
 WORKDIR /app
 COPY package.json package-lock.json tsconfig.json ./
 RUN npm ci

@@ -44,6 +44,29 @@ node qlar-connector.cjs enroll --hub <address from the CMS> --code <code from th
 Then, on the phone: WhatsApp -> Linked devices -> Link a device, and scan the QR code shown in the
 CMS.
 
+## On a VPS (Linux server)
+
+If the connector should run on a Linux server you rent (a VPS), the CMS's **VPS** tab prints one line
+to paste on your own computer. It logs in to the server with `ssh`, installs Docker when the server
+has none, and starts the connector there:
+
+```bash
+ssh -t -i <your key file> <user>@<server address> "curl -fsSL https://github.com/qlar-ai/qlar-baileys-connector/releases/download/v<version>/install.sh -o qlar-install.sh && bash qlar-install.sh --hub <address from the CMS> --code <code from the CMS>"
+```
+
+- Your SSH key stays on your computer: the CMS only puts the key's file name into the line.
+- `ssh` is built into Windows 10 and 11, macOS and Linux. Leave out `-i <your key file>` when your
+  key is already in the default place (`~/.ssh`).
+- Already logged in to the server? Paste only the part between the quotes.
+- The server needs: Linux on x86_64 or arm64, `curl`, root or `sudo`, and outbound HTTPS. It needs no
+  open port. 1 GB of memory is enough.
+- Running the line again upgrades the connector and keeps the linked number (the code is then
+  ignored).
+
+The script, `install.sh`, is published with each release, with its SHA-256 in `install.sh.sha256`.
+Read it before you run it if you like: it only installs Docker (with Docker's own script,
+get.docker.com) and runs the same `docker run` line as above.
+
 ## Commands
 
 | Command | What it does |
@@ -92,6 +115,7 @@ and does not connect it.
 
 Docker: stop and remove the container (`docker rm -f qlar-connector`), then run the install line
 again with the new `<version>`. The `qlar-connector-state` volume keeps your linked number.
+VPS: run the VPS line again with the new `<version>`; it replaces the container itself.
 Node.js: download the new `qlar-connector.cjs` over the old one and start it again with `run`.
 
 ## Linking a different number
@@ -102,10 +126,12 @@ ignores a new pairing code.
 
 ## Verifying a download
 
-Each release publishes `qlar-connector.sha256` next to `qlar-connector.cjs`:
+Each release publishes `qlar-connector.sha256` next to `qlar-connector.cjs`, and
+`install.sh.sha256` next to `install.sh`:
 
 ```bash
 sha256sum -c qlar-connector.sha256
+sha256sum -c install.sh.sha256
 ```
 
 ## Troubleshooting
