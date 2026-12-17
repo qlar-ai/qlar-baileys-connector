@@ -104,6 +104,9 @@ docker pull "$IMAGE"
 
 if docker container inspect "$CONTAINER" >/dev/null 2>&1; then
   say "Replacing the existing ${CONTAINER} container (the volume ${VOLUME} and its linked number are kept)"
+  # Stop it first: a stopped connector releases the lock on its state folder. Killed by rm -f, it leaves the
+  # lock behind, and the new one waits 20 s for it and prints an error meanwhile.
+  docker stop -t 15 "$CONTAINER" >/dev/null 2>&1 || true
   docker rm -f "$CONTAINER" >/dev/null
 fi
 
@@ -150,5 +153,6 @@ ${next}
 Useful commands on this server:
   ${sudo_prefix}docker logs -f ${CONTAINER}     follow its output (Ctrl+C stops following, not the connector)
   ${sudo_prefix}docker restart ${CONTAINER}     restart it; the linked number stays
-  ${sudo_prefix}docker rm -f ${CONTAINER}       stop and remove it; the number stays in the volume ${VOLUME}
+  ${sudo_prefix}docker stop ${CONTAINER}        stop it; the number stays in the volume ${VOLUME}
+  ${sudo_prefix}docker rm ${CONTAINER}          then remove it (stop first, so it releases its state folder)
 EOF
