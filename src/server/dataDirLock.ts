@@ -76,7 +76,12 @@ export class DataDirLock {
 
       if (!told && content !== undefined) {
         told = true
-        opts.log.error({ dir, holder: describe(content) }, '[lock] another connector holds this data directory - no session is started until it stops')
+        // A warning, not an error: most often the holder was a connector killed without stopping (docker rm -f),
+        // and this one takes over after `staleMs`. Only a holder that is really running keeps it waiting.
+        opts.log.warn(
+          { dir, holder: describe(content), waitSeconds: Math.round(staleMs / 1000) },
+          '[lock] the data directory is locked by another connector - waiting: a lock left by a connector that was killed is taken over shortly; while another connector really runs on it, no session is started until it stops',
+        )
       }
       await sleep(pollMs)
     }

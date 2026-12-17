@@ -113,7 +113,7 @@ and does not connect it.
 
 ## Upgrading
 
-Docker: stop and remove the container (`docker rm -f qlar-connector`), then run the install line
+Docker: stop and remove the container (`docker stop qlar-connector && docker rm qlar-connector`), then run the install line
 again with the new `<version>`. The `qlar-connector-state` volume keeps your linked number.
 VPS: run the VPS line again with the new `<version>`; it replaces the container itself.
 Node.js: download the new `qlar-connector.cjs` over the old one and start it again with `run`.
@@ -143,4 +143,5 @@ sha256sum -c install.sh.sha256
 | `Node 24 or newer is required` | Upgrade Node.js, or use the Docker install. |
 | `Nothing is enrolled in this state directory` | You ran `run` before `enroll`, or you are in a different folder or volume. Run `enroll` with a code. |
 | `Could not secure the session after pairing` | The Qlar hub could not confirm the connector's key in time. Create a new code in the CMS and enroll again. |
+| `the data directory is locked by another connector - waiting` | The previous connector was removed without being stopped first (`docker rm -f`), so its lock stayed behind. Wait about 20 seconds: the new one takes it over and starts. If it keeps waiting, another connector really runs on the same volume or folder: stop one of them. |
 | `requires a secure reconnect` | The Qlar hub no longer accepts this connector version. Upgrade to the latest release (see Upgrading); if the message stays after the upgrade, link the number again (see Linking a different number). |
