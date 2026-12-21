@@ -10,12 +10,18 @@ import { atomicWriteFileSync, OUTBOX_DIR, SessionStateCipher, StateLog } from '.
   of the state. Messenger-BE recognises a repeated MessageInbound by its WhatsApp id, so sending one again
   after a lost reply is safe. A message is never dropped because Messenger-BE refuses it (its database or Redis
   may be away for an hour), only for its age; one that is refused again and again no longer holds up the ones
-  behind it. A reaction has no such id: it is kept only until it has been sent once.
+  behind it. A reaction has no such id: it is kept only until it has been sent once. So is a group join, for a
+  second reason: a hub that predates GroupMembersJoined refuses it every time, and it must never wedge the queue.
 
   No Baileys import here, so it can be tested under tsx.
 */
 
-export type OutboxMethod = 'MessageInbound' | 'ReactionInbound'
+export type OutboxMethod = 'MessageInbound' | 'ReactionInbound' | 'GroupMembersJoined'
+
+const OUTBOX_METHODS: readonly OutboxMethod[] = ['MessageInbound', 'ReactionInbound', 'GroupMembersJoined']
+
+/** Methods sent once and dropped on failure: no id to recognise a repeat by, or a hub that may not know them. */
+const SENT_ONCE: readonly OutboxMethod[] = ['ReactionInbound', 'GroupMembersJoined']
 
 interface OutboxItem {
   method: OutboxMethod
@@ -101,7 +107,7 @@ export class InboundOutbox {
       try {
         const text = this.cipher().decodeFile(`${OUTBOX_DIR}/${name}`, fs.readFileSync(path.join(this.dir, name), 'utf-8'))
         const item = JSON.parse(text) as OutboxItem
-        if (item.method !== 'MessageInbound' && item.method !== 'ReactionInbound') continue
+        if (!OUTBOX_METHODS.includes(item.method)) continue
         stored.push({ method: item.method, payload: item.payload, at: item.at, file: name, refused: 0, notBefore: 0 })
       } catch (err) {
         // Left as it is, like every state file that does not open.
@@ -187,9 +193,10 @@ export class InboundOutbox {
       this.remove(item)
       return true
     } catch (err) {
-      if (item.method === 'ReactionInbound') {
-        // Messenger-BE may have taken it: without an id to recognise it by, it is not sent twice.
-        this.opts.log.error({ err }, '[hub] ReactionInbound failed')
+      if (SENT_ONCE.includes(item.method)) {
+        // Messenger-BE may have taken it: without an id to recognise it by, it is not sent twice. A join
+        // may also meet a hub that has no such method, which would refuse it forever.
+        this.opts.log.error({ err }, `[hub] ${item.method} failed`)
         this.remove(item)
         return true
       }

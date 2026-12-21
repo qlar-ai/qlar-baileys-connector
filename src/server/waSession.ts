@@ -23,6 +23,7 @@ import { fetchPublicImage } from './safeImage'
 import { useEncryptedMultiFileAuthState } from './encryptedAuthState'
 import { resolveWaVersion } from './waVersion'
 import { MentionBook, senderNameOf, stripOwnMentions } from './mentionBook'
+import { joinedMembersOf, JoinedMember } from './groupJoins'
 
 // Lives in sessionState (no Baileys import, so it is testable); re-exported for existing callers.
 export { isLinked } from './sessionState'
@@ -187,6 +188,16 @@ export interface InboundReaction {
   isFromSelf?: boolean
 }
 
+/** Members who joined a group, as forwarded upstream. */
+export interface GroupMembersJoined {
+  groupJid: string
+  /** Group subject, when known. */
+  groupName: string
+  members: JoinedMember[]
+  /** Who added them, when WhatsApp says; '' for an invite-link join. */
+  addedBy: string
+}
+
 export interface WaCallbacks {
   onQr: (qrBase64: string) => void
   onConnected: (phoneNumber: string) => void
@@ -194,6 +205,11 @@ export interface WaCallbacks {
   onDisconnected: (reason: string, shouldReconnect: boolean, statusCode?: number) => void
   onMessage: (msg: InboundMessage) => void
   onReaction: (reaction: InboundReaction) => void
+  /**
+   * People added to a group this number is in. Only `add` events, never our own number, never an
+   * empty list. Optional, so a caller that does not forward joins needs no stub.
+   */
+  onMembersJoined?: (event: GroupMembersJoined) => void
   /**
    * Turns a downloaded voice note into words, by asking Messenger-BE.
    *
@@ -838,6 +854,26 @@ export class WaSession {
         this.groupSizes.delete(jid)
         this.groupSubjects.delete(jid)
         return
+      }
+
+      // Joins go upstream before the size bookkeeping below, which returns early when no count is cached.
+      const joined = joinedMembersOf(
+        event.action,
+        participants as Parameters<typeof joinedMembersOf>[1],
+        (id) => this.isSelf(id),
+        (id) => this.mentionBook.nameOf(id),
+      )
+      if (joined.length > 0 && cb.onMembersJoined) {
+        try {
+          cb.onMembersJoined({
+            groupJid: jid,
+            groupName: this.groupSubjects.get(jid) ?? '',
+            members: joined,
+            addedBy: event.authorPn ?? event.author ?? '',
+          })
+        } catch (err) {
+          this.log.warn({ err, jid }, '[wa] forwarding a group join failed')
+        }
       }
 
       const next = participantCountAfter(this.groupSizes.get(jid), event.action, participants.length)
