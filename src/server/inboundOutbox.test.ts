@@ -237,3 +237,38 @@ test('wipedSession_IsNotRecreatedByAWaitingMessage', () => {
   s.gate.dispose()
   assert.ok(!fs.existsSync(s.sessionDir))
 })
+
+test('groupJoinRefused_DroppedAfterOneTry_MessagesBehindItStillGo', async () => {
+  let failJoin = true
+  const delivered: unknown[] = []
+  const s = setup({
+    deliver: async (method: OutboxMethod, payload: unknown) => {
+      // A hub that predates GroupMembersJoined: the method does not exist there, so it always fails.
+      if (method === 'GroupMembersJoined' && failJoin) throw new Error('Method does not exist')
+      delivered.push(payload)
+    },
+  })
+  s.gate.open()
+  const outbox = s.make()
+  outbox.add('GroupMembersJoined', 'join')
+  outbox.add('MessageInbound', 'a')
+  await tick(40)
+  failJoin = false
+  await tick(40)
+  assert.deepEqual(delivered, ['a'], 'the join is not retried, the message is not held up')
+  assert.deepEqual(s.files(), [])
+})
+
+test('groupJoinWhileHubAway_KeptOnDisk_DeliveredByNextRun', async () => {
+  const s = setup()
+  const first = s.make()
+  first.add('GroupMembersJoined', 'join')
+  first.stop()
+  s.gate.dispose()
+
+  s.gate.open()
+  const second = s.make()
+  second.load()
+  await tick()
+  assert.deepEqual(s.delivered, ['join'])
+})

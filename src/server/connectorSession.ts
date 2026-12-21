@@ -523,6 +523,8 @@ export class ConnectorSession {
         // quietly stop showing the idle-revocation warning until the process restarted.
         await this.declareHosted()
         await this.declareVoiceSupport()
+        await this.declareReactionSupport()
+    await this.declareReactionSupport()
         await this.declareImageSupport()
         await this.announceWaState()
       } catch (err) {
@@ -626,6 +628,7 @@ export class ConnectorSession {
     if (this.cancelled) return
     await this.declareHosted()
     await this.declareVoiceSupport()
+    await this.declareReactionSupport()
     await this.declareImageSupport()
     await this.announceWaState()
     if (this.cancelled) return
@@ -849,6 +852,28 @@ export class ConnectorSession {
       // Expected, and harmless, against a Messenger-BE that predates voice notes: the hub method
       // does not exist there, so this throws and the channel simply stays text-only.
       this.log.warn({ err }, '[hub] DeclareVoiceSupport failed — answers will be text only')
+    }
+  }
+
+  /**
+   * Tell Messenger-BE this build can put an emoji reaction on a message, so it may push one here.
+   *
+   * Same reason as voice and pictures: SignalR resolves client methods by name, so a `SendReaction`
+   * push to a connector without the handler is accepted and dropped in silence — and an answer given
+   * as a reaction alone would reach nobody. Messenger-BE therefore only lets a self-hosted channel
+   * react once it has heard this. Re-declared on every reconnect because the server keeps it in memory.
+   *
+   * Failure is not fatal: against a Messenger-BE that predates the method this throws, and the
+   * channel simply answers in writing, as it always did.
+   */
+  private async declareReactionSupport(): Promise<void> {
+    if (!this.sessionId) return
+
+    try {
+      await this.hubInvoke(this.connection, 'DeclareReactionSupport', this.sessionId)
+      this.log.info('[hub] declared reaction support')
+    } catch (err) {
+      this.log.warn({ err }, '[hub] DeclareReactionSupport failed — answers will not use reactions')
     }
   }
 
@@ -1227,6 +1252,7 @@ export class ConnectorSession {
     })
     await this.declareHosted()
     await this.declareVoiceSupport()
+    await this.declareReactionSupport()
     await this.declareImageSupport()
     this.unlinkedSince = Date.now()
     this.reconnectAttempt = 0
@@ -1375,6 +1401,18 @@ export class ConnectorSession {
               groupName: reaction.groupName ?? '',
               isFromSelf: reaction.isFromSelf ?? false,
             })
+        },
+        onMembersJoined: (event) => {
+          // Sent once and never retried (see InboundOutbox): `:latest` also reaches hubs without
+          // GroupMembersJoined, and a join that cannot be handed over must not hold up messages.
+          outbox.add('GroupMembersJoined', {
+            sessionId,
+            agentId: this.agentId,
+            groupJid: event.groupJid,
+            groupName: event.groupName,
+            members: event.members,
+            addedBy: event.addedBy,
+          })
         },
       })
       .catch((err) => {
