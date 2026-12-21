@@ -1,6 +1,6 @@
 {
   "name": "qlar-connector",
-  "version": "1.5.1",
+  "version": "1.5.2",
   "description": "QLAR WhatsApp connector: runs on your own machine and bridges Baileys to Qlar. One number per state directory, outbound connections only.",
   "main": "dist/selfhosted/main.js",
   "engines": {
